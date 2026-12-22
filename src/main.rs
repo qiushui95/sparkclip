@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod diagnostics;
 mod search;
 mod storage;
 mod transform;
@@ -285,6 +286,7 @@ impl Controller {
         app.set_pref_passwords(self.config.ignore_passwords);
         app.set_pref_check_updates(self.config.check_updates);
         app.set_current_version(CURRENT_VERSION.into());
+        app.set_has_crash_log(diagnostics::has_crash_log());
         if let Some(ref rel) = self.latest_release {
             app.set_update_available(true);
             app.set_latest_version(rel.version.clone().into());
@@ -1213,6 +1215,8 @@ fn extract_hwnd(_app: &AppWindow) -> isize {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    diagnostics::install_panic_hook();
+
     // Handle self-update helper mode before single-instance mutex
     if let Some(code) = handle_cli_apply_update() {
         std::process::exit(code);
@@ -2757,6 +2761,30 @@ fn main() -> Result<(), slint::PlatformError> {
         app.on_open_release_page(move || {
             if let Some(ref rel) = ctrl.borrow().latest_release {
                 open_shell_path(&rel.html_url);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let weak = app.as_weak();
+        app.on_report_bug(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.borrow_mut().hide_popup_window(&app);
+            }
+            let url = diagnostics::build_bug_report_url(true);
+            open_shell_path(&url);
+        });
+    }
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let weak = app.as_weak();
+        app.on_open_crash_log(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.borrow_mut().hide_popup_window(&app);
+            }
+            let path = Config::crash_log_path();
+            if let Some(dir) = path.parent() {
+                open_in_explorer(&dir.to_string_lossy(), Some("crash.log"));
             }
         });
     }

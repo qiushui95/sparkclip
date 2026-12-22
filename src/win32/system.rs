@@ -10,7 +10,8 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -181,6 +182,94 @@ pub fn is_installed_via_msi() -> bool {
         }
     }
     false
+}
+
+fn read_reg_sz(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, subkey, Some(0), KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut size: u32 = 0;
+        let mut reg_type = REG_SZ;
+        let ok = RegQueryValueExW(hkey, name, None, Some(&mut reg_type), None, Some(&mut size)).is_ok();
+        if !ok || reg_type != REG_SZ || size < 2 {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let ok2 = RegQueryValueExW(
+            hkey,
+            name,
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok2 {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let s = String::from_utf16_lossy(&buf).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+fn read_reg_dword(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<u32> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, subkey, Some(0), KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut data: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let mut reg_type = REG_DWORD;
+        let ok = RegQueryValueExW(
+            hkey,
+            name,
+            None,
+            Some(&mut reg_type),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if ok && reg_type == REG_DWORD {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
+/// Reads a human-readable Windows version string (e.g. `Windows 11 24H2 (Build 26100.3476)`).
+pub fn read_windows_version_string() -> String {
+    let subkey = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let build_str = read_reg_sz(HKEY_LOCAL_MACHINE, subkey, w!("CurrentBuildNumber"));
+    let display_ver = read_reg_sz(HKEY_LOCAL_MACHINE, subkey, w!("DisplayVersion"));
+    let ubr = read_reg_dword(HKEY_LOCAL_MACHINE, subkey, w!("UBR"));
+
+    let Some(build) = build_str else {
+        return "Windows x64".to_string();
+    };
+    let build_num: u32 = build.parse().unwrap_or(0);
+    let os_name = if build_num >= 22000 {
+        "Windows 11"
+    } else {
+        "Windows 10"
+    };
+    let full_build = match ubr {
+        Some(u) => format!("{build}.{u}"),
+        None => build,
+    };
+    match display_ver {
+        Some(dv) => format!("{os_name} {dv} (Build {full_build})"),
+        None => format!("{os_name} (Build {full_build})"),
+    }
 }
 
 /// Returns true if the process owning `hwnd_raw` runs elevated (or denies token inspection under UIPI).

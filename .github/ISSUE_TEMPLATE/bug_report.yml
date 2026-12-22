@@ -1,0 +1,59 @@
+name: Bug report
+description: Something isn't working as expected in SparkClip
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve SparkClip! No telemetry is ever collected automatically — everything you submit below is completely visible to you.
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly (what you did and what went wrong).
+      placeholder: e.g. Pressed Win+V in Chrome and the popup did not appear...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce (optional)
+      placeholder: |
+        1. Copy an image or text from ...
+        2. Press Win+V
+        3. ...
+
+  - type: input
+    id: version
+    attributes:
+      label: SparkClip version
+      placeholder: e.g. v0.1.3
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows version
+      placeholder: e.g. Windows 11 24H2 (Build 26100)
+
+  - type: dropdown
+    id: install_mode
+    attributes:
+      label: Installation method
+      options:
+        - MSI installer
+        - Inno Setup (.exe)
+        - Portable (.zip / .exe)
+        - Rustyard
+        - Built from source
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Crash log or details (optional)
+      description: If `%LOCALAPPDATA%\SparkClip\crash.log` exists, the latest entry is prefilled here. Never paste private clipboard contents or passwords.
+      render: text

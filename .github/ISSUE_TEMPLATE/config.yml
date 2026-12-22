@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Releases & Changelog
+    url: https://github.com/rostikowb/sparkclip/releases
+    about: Check if your issue was already fixed in the latest release
+  - name: Rustyard Community Discord
+    url: https://rustyard.store/discord/
+    about: Chat with other Rust desktop app users on Rustyard's Discord

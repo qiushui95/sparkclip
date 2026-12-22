@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest an idea or improvement for SparkClip
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        SparkClip aims to stay ultra-lightweight (~4-6 MB idle RAM, 0% idle CPU, zero telemetry). Tell us what would make it better for you!
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      placeholder: e.g. I often want to...
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      placeholder: Describe how you'd like it to work (shortcut, UI behavior, setting, etc.)
+    validations:
+      required: true

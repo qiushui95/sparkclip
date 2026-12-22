@@ -131,6 +131,7 @@ export component SettingsView inherits VerticalLayout {
     in property <bool> update-checking: false;
     in property <string> current-version: "0.1.0";
     in property <string> latest-version: "";
+    in property <bool> has-crash-log: false;
 
     callback back();
     callback cycle-hotkey();
@@ -150,6 +151,8 @@ export component SettingsView inherits VerticalLayout {
     callback toggle-check-updates();
     callback check-updates-now();
     callback open-update-view();
+    callback report-bug();
+    callback open-crash-log();
 
     spacing: 0px;
 
@@ -529,6 +532,28 @@ export component SettingsView inherits VerticalLayout {
                     text: root.update-checking ? I18n.checking-updates : I18n.check-now;
                     enabled: !root.update-checking;
                     clicked => { root.check-updates-now(); }
+                }
+            }
+
+            SettingRow {
+                label: I18n.report-bug;
+                subtitle: root.has-crash-log ? I18n.report-bug-crash-sub : I18n.report-bug-sub;
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+
+                    if root.has-crash-log: IconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("../../assets/icons/file.svg");
+                        icon-size: 16px;
+                        clicked => { root.open-crash-log(); }
+                    }
+
+                    ControlButton {
+                        y: (parent.height - self.height) / 2;
+                        text: I18n.report-bug-btn;
+                        clicked => { root.report-bug(); }
+                    }
                 }
             }
 

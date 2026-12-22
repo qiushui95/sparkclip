@@ -180,6 +180,7 @@ export component AppWindow inherits Window {
     in property <string> latest-version: "";
     in property <string> update-changelog: "";
     in property <string> update-status: "";
+    in property <bool> has-crash-log: false;
 
     // Overlays & Toasts
     in-out property <string> active-overlay: ""; // "" | filter | more | context | confirm-clear
@@ -258,6 +259,8 @@ export component AppWindow inherits Window {
     callback install-update();
     callback skip-update();
     callback open-release-page();
+    callback report-bug();
+    callback open-crash-log();
 
     // Focus helper callable from Rust when popup opens
     public function focus-search() {
@@ -1223,6 +1226,7 @@ export component AppWindow inherits Window {
                 update-checking: root.update-checking;
                 current-version: root.current-version;
                 latest-version: root.latest-version;
+                has-crash-log: root.has-crash-log;
 
                 back => { root.go-back(); }
                 cycle-hotkey => { root.cycle-hotkey(); }
@@ -1242,6 +1246,8 @@ export component AppWindow inherits Window {
                 toggle-check-updates => { root.toggle-check-updates(); }
                 check-updates-now => { root.check-updates-now(); }
                 open-update-view => { root.open-update-view(); }
+                report-bug => { root.report-bug(); }
+                open-crash-log => { root.open-crash-log(); }
             }
 
             // === UPDATE CHANGELOG VIEW ===

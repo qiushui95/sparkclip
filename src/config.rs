@@ -227,6 +227,10 @@ impl Config {
         Self::data_dir().join("images")
     }
 
+    pub fn crash_log_path() -> PathBuf {
+        Self::data_dir().join("crash.log")
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         match fs::read_to_string(&path) {
