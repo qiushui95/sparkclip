@@ -6,7 +6,7 @@ use crate::storage::classifier::ClipKind;
 use crate::storage::db::Database;
 use crate::transform::{apply_transform, TransformKind};
 use crate::updater::{download_and_launch_update, fetch_latest_release};
-use crate::win32::clipboard::write_text;
+use crate::win32::clipboard::{current_clipboard_seq, write_text};
 use crate::win32::ocr::recognize_image_file;
 use crate::win32::save_dialog::save_png_dialog;
 use crate::win32::service::is_recording_paused;
@@ -134,6 +134,10 @@ fn register_window_and_section_callbacks(
                     }
                     return;
                 }
+                "__show_safe_mode_warning" => {
+                    ctrl.borrow_mut().show_safe_mode_warning(&app, &ctrl);
+                    return;
+                }
                 "__pause_on" | "__pause_off" => {
                     // Single source of truth is the Win32 atomic; UI reflects current state.
                     let actual = is_recording_paused();
@@ -150,7 +154,10 @@ fn register_window_and_section_callbacks(
                         .unwrap_or_default();
                     let mut c = ctrl.borrow_mut();
                     let cur_seq = c.paste_seq.load(std::sync::atomic::Ordering::SeqCst);
-                    if let Some(fb) = latest_current_paste_feedback(drained, cur_seq) {
+                    let cur_clip_seq = current_clipboard_seq();
+                    if let Some(fb) =
+                        latest_current_paste_feedback(drained, cur_seq, cur_clip_seq)
+                    {
                         let msg = c.t(&fb.uk, &fb.en).to_string();
                         if c.popup_visible {
                             c.show_notice(&app, msg, fb.is_error, false, app.as_weak(), &ctrl);
@@ -160,6 +167,7 @@ fn register_window_and_section_callbacks(
                             c.service.show_tray_notice("SparkClip", &msg, fb.is_error);
                             c.pending_paste_error = Some((
                                 fb.paste_seq,
+                                fb.expected_clip_seq,
                                 msg,
                                 fb.is_error,
                                 std::time::Instant::now(),
@@ -184,6 +192,7 @@ fn register_window_and_section_callbacks(
                         app.set_ocr_busy(false);
                         match result {
                             Ok(text) => {
+                                let _ = c.next_paste_seq();
                                 let copied = write_text(&text).is_written();
                                 if !is_recording_paused()
                                     && c.policy.privacy_snapshot().capture_allowed
@@ -1168,28 +1177,39 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
             let mut c = ctrl.borrow_mut();
             let next = !c.config.startup;
             if !next && c.config.elevated_mode {
-                let removed = if is_running_elevated() {
-                    remove_elevated_task().is_ok()
+                if is_running_elevated() {
+                    // Already elevated (no UAC prompt): persist config.toml FIRST so disk save
+                    // failure never removes SparkClipElevated or mutates HKCU Run (R4-08).
+                    let _ = c.commit_config_with_os_effect(
+                        &app,
+                        &ctrl,
+                        |cfg| {
+                            cfg.elevated_mode = false;
+                            cfg.startup = false;
+                        },
+                        || remove_elevated_task().is_ok() && set_autostart(false),
+                        "Не вдалося оновити автозапуск у Windows",
+                        "Failed to update Windows startup setting",
+                    );
                 } else {
                     c.focus_timer.stop();
                     let launched = launch_elevated_self("--remove-elevated-task");
                     if c.popup_visible {
                         c.start_focus_watcher(&app, &ctrl);
                     }
-                    launched
-                };
-                if removed {
-                    if c.commit_config_change(&app, &ctrl, |cfg| {
-                        cfg.elevated_mode = false;
-                        cfg.startup = false;
-                    }) {
-                        let _ = set_autostart(false);
+                    if launched {
+                        if c.commit_config_change(&app, &ctrl, |cfg| {
+                            cfg.elevated_mode = false;
+                            cfg.startup = false;
+                        }) {
+                            let _ = set_autostart(false);
+                        }
+                    } else {
+                        let msg = c
+                            .t("Запит UAC скасовано", "UAC prompt cancelled")
+                            .to_string();
+                        c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                     }
-                } else {
-                    let msg = c
-                        .t("Запит UAC скасовано", "UAC prompt cancelled")
-                        .to_string();
-                    c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 }
             } else {
                 // Save config.toml FIRST so a disk write failure never mutates HKCU Run (R4-08).
@@ -1226,14 +1246,20 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                     c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 }
             } else if is_running_elevated() {
-                if remove_elevated_task().is_ok()
-                    && c.commit_config_change(&app, &ctrl, |cfg| {
+                let restore_hkcu_startup = c.config.startup;
+                if c.commit_config_with_os_effect(
+                    &app,
+                    &ctrl,
+                    |cfg| {
                         cfg.elevated_mode = false;
-                    })
-                {
-                    if c.config.startup {
-                        let _ = set_autostart(true);
-                    }
+                    },
+                    || {
+                        remove_elevated_task().is_ok()
+                            && (!restore_hkcu_startup || set_autostart(true))
+                    },
+                    "Не вдалося вимкнути режим Адміністратора",
+                    "Failed to disable Administrator mode",
+                ) {
                     let msg = c
                         .t(
                             "Вимкнено (застосується після перезапуску)",

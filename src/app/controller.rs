@@ -127,14 +127,16 @@ pub fn parse_context_clip_id(raw: &str) -> Option<i64> {
 }
 
 /// Filters queued async paste notifications so stale PNG/paste feedback from an earlier
-/// paste generation is discarded after any newer copy or paste (R4-07).
+/// paste generation or an earlier external clipboard sequence is discarded after any newer
+/// in-app copy/paste or external copy (R4-07).
 pub fn latest_current_paste_feedback(
     drained: Vec<PasteFeedback>,
     current_paste_seq: u64,
+    current_clip_seq: u32,
 ) -> Option<PasteFeedback> {
-    drained
-        .into_iter()
-        .rfind(|fb| fb.paste_seq == current_paste_seq)
+    drained.into_iter().rfind(|fb| {
+        fb.paste_seq == current_paste_seq && fb.expected_clip_seq == current_clip_seq
+    })
 }
 
 /// Two-phase commit for settings backed by Windows OS/registry state (R4-08):
@@ -182,22 +184,16 @@ fn restore_pending_undo_inner(
 fn push_paste_feedback_if_current(
     mailbox: &PasteErrorMailbox,
     paste_seq_ref: &AtomicU64,
-    expected_seq: u64,
-    is_error: bool,
-    uk: &str,
-    en: &str,
+    feedback: PasteFeedback,
     weak: slint::Weak<AppWindow>,
 ) {
-    if paste_seq_ref.load(Ordering::SeqCst) != expected_seq {
+    if paste_seq_ref.load(Ordering::SeqCst) != feedback.paste_seq
+        || current_clipboard_seq() != feedback.expected_clip_seq
+    {
         return;
     }
     if let Ok(mut q) = mailbox.lock() {
-        q.push_back(PasteFeedback {
-            paste_seq: expected_seq,
-            is_error,
-            uk: uk.to_string(),
-            en: en.to_string(),
-        });
+        q.push_back(feedback);
     }
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
@@ -232,7 +228,7 @@ pub struct Controller {
     pub preview_item: Option<ClipRecord>,
 
     pub pending_undo: Option<ClipRecord>,
-    pub pending_paste_error: Option<(u64, String, bool, Instant)>,
+    pub pending_paste_error: Option<(u64, u32, String, bool, Instant)>,
     pub thumb_cache: LruThumbCache,
     pub latest_release: Option<ReleaseInfo>,
     pub draft_limit: Option<usize>,
@@ -318,7 +314,7 @@ impl Controller {
             rec
         } else {
             self.pending_undo = prev_undo;
-            None
+            return None;
         };
         self.pending_undo = deleted.clone();
         deleted
@@ -470,10 +466,11 @@ impl Controller {
         os_err_uk: &str,
         os_err_en: &str,
     ) -> bool {
-        let prev = self.config.clone();
+        let mut prev = self.config.clone();
         let mut next = prev.clone();
         mutate(&mut next);
         if Config::is_safe_mode() {
+            prev.needs_privacy_confirmation = true;
             next.needs_privacy_confirmation = true;
         }
 
@@ -635,6 +632,34 @@ impl Controller {
         self.sync_settings_props(app);
     }
 
+    /// Surfaces the Safe Mode warning banner & toast without ever hiding an open popup
+    /// or confirming Safe Mode (used by both tray `MENU_RESUME` and UI `set-paused(false)` — R4-01).
+    pub fn show_safe_mode_warning(
+        &mut self,
+        app: &AppWindow,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        if !self.popup_visible {
+            self.open_popup(app, "history", ctrl_rc);
+        } else {
+            app.set_active_overlay(SharedString::default());
+            if app.get_page().as_str() != "list" {
+                app.set_page("list".into());
+                self.render_current_section(app);
+            }
+        }
+        self.paused = is_recording_paused();
+        app.set_paused(self.paused);
+        app.set_safe_mode(Config::is_safe_mode());
+        let msg = self
+            .t(
+                "Перевірте налаштування та натисніть «Підтвердити» у банері",
+                "Review settings and click Confirm in the banner",
+            )
+            .to_string();
+        self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+    }
+
     /// Sets explicit pause state (`true` = Pause, `false` = Resume) without blind toggling (R4-05).
     /// Never confirms Safe Mode: attempting normal Resume while in Safe Mode shows the warning
     /// banner instead so the user must explicitly confirm privacy settings (R4-01).
@@ -645,20 +670,7 @@ impl Controller {
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
         if !desired_paused && Config::is_safe_mode() {
-            if app.get_page().as_str() != "list" {
-                app.set_page("list".into());
-                self.render_current_section(app);
-            }
-            self.paused = is_recording_paused();
-            app.set_paused(self.paused);
-            app.set_safe_mode(true);
-            let msg = self
-                .t(
-                    "Перевірте налаштування та натисніть «Підтвердити» у банері",
-                    "Review settings and click Confirm in the banner",
-                )
-                .to_string();
-            self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+            self.show_safe_mode_warning(app, ctrl_rc);
             return;
         }
 
@@ -687,14 +699,15 @@ impl Controller {
         if !Config::is_safe_mode() {
             return;
         }
-        // Apply any pending retention draft into config before confirming
-        if let Some(l) = self.draft_limit.take() {
-            self.config.history_limit = l;
+        // Build an atomic candidate so failed disk writes NEVER mutate self.config or drop drafts.
+        let mut candidate = self.config.clone();
+        if let Some(l) = self.draft_limit {
+            candidate.history_limit = l;
         }
-        if let Some(d) = self.draft_days.take() {
-            self.config.retention_days = d;
+        if let Some(d) = self.draft_days {
+            candidate.retention_days = d;
         }
-        if self.config.confirm_safe_mode().is_err() {
+        if candidate.confirm_safe_mode().is_err() {
             let msg = self
                 .t(
                     "Не вдалося зберегти налаштування",
@@ -704,6 +717,10 @@ impl Controller {
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             return;
         }
+        self.config = candidate;
+        self.draft_limit = None;
+        self.draft_days = None;
+
         let mut pruned = false;
         if let Ok(d) = self.db.lock() {
             self.publish_policy_locked(false);
@@ -730,6 +747,8 @@ impl Controller {
             self.reload_from_db();
             self.render_current_section(app);
             self.sync_settings_props(app);
+        } else {
+            self.sync_settings_props_light(app);
         }
         let msg = self
             .t(
@@ -1251,8 +1270,9 @@ impl Controller {
         }
 
         self.render_current_section(app);
-        if let Some((fb_seq, msg, is_error, at)) = self.pending_paste_error.take()
+        if let Some((fb_seq, fb_clip_seq, msg, is_error, at)) = self.pending_paste_error.take()
             && fb_seq == self.paste_seq.load(Ordering::SeqCst)
+            && fb_clip_seq == current_clipboard_seq()
             && at.elapsed() < Duration::from_secs(30)
         {
             self.show_notice(app, msg, is_error, false, app.as_weak(), ctrl_rc);
@@ -1339,9 +1359,6 @@ impl Controller {
         my_paste_seq: u64,
         weak: slint::Weak<AppWindow>,
     ) {
-        if prev == 0 {
-            return;
-        }
         let paste_seq_ref = Arc::clone(&self.paste_seq);
         let err_mailbox = Arc::clone(&self.paste_error_mailbox);
         std::thread::spawn(move || {
@@ -1349,10 +1366,13 @@ impl Controller {
                 push_paste_feedback_if_current(
                     &err_mailbox,
                     &paste_seq_ref,
-                    my_paste_seq,
-                    false,
-                    "Скопійовано в буфер (натисніть Ctrl+V)",
-                    "Copied to clipboard (press Ctrl+V to paste)",
+                    PasteFeedback {
+                        paste_seq: my_paste_seq,
+                        expected_clip_seq: written_seq,
+                        is_error: false,
+                        uk: "Скопійовано в буфер (натисніть Ctrl+V)".to_string(),
+                        en: "Copied to clipboard (press Ctrl+V to paste)".to_string(),
+                    },
                     weak,
                 );
             }
@@ -1396,10 +1416,13 @@ impl Controller {
                     push_paste_feedback_if_current(
                         &err_mailbox,
                         &paste_seq_ref,
-                        my_paste_seq,
-                        true,
-                        "Не вдалося декодувати PNG",
-                        "Failed to decode PNG image",
+                        PasteFeedback {
+                            paste_seq: my_paste_seq,
+                            expected_clip_seq: initial_clip_seq,
+                            is_error: true,
+                            uk: "Не вдалося декодувати PNG".to_string(),
+                            en: "Failed to decode PNG image".to_string(),
+                        },
                         weak_err,
                     );
                     return;
@@ -1410,17 +1433,19 @@ impl Controller {
                     paste_seq_ref.load(Ordering::SeqCst) == my_paste_seq
                 }) {
                     ClipboardWriteOutcome::Written(written_seq) => {
-                        if prev != 0
-                            && !paste_into_window(prev, written_seq)
+                        if !paste_into_window(prev, written_seq)
                             && current_clipboard_seq() == written_seq
                         {
                             push_paste_feedback_if_current(
                                 &err_mailbox,
                                 &paste_seq_ref,
-                                my_paste_seq,
-                                false,
-                                "Скопійовано в буфер (натисніть Ctrl+V)",
-                                "Copied to clipboard (press Ctrl+V to paste)",
+                                PasteFeedback {
+                                    paste_seq: my_paste_seq,
+                                    expected_clip_seq: written_seq,
+                                    is_error: false,
+                                    uk: "Скопійовано в буфер (натисніть Ctrl+V)".to_string(),
+                                    en: "Copied to clipboard (press Ctrl+V to paste)".to_string(),
+                                },
                                 weak_err,
                             );
                         }
@@ -1429,10 +1454,13 @@ impl Controller {
                         push_paste_feedback_if_current(
                             &err_mailbox,
                             &paste_seq_ref,
-                            my_paste_seq,
-                            true,
-                            "Не вдалося скопіювати зображення в буфер",
-                            "Failed to copy image to clipboard",
+                            PasteFeedback {
+                                paste_seq: my_paste_seq,
+                                expected_clip_seq: initial_clip_seq,
+                                is_error: true,
+                                uk: "Не вдалося скопіювати зображення в буфер".to_string(),
+                                en: "Failed to copy image to clipboard".to_string(),
+                            },
                             weak_err,
                         );
                     }
@@ -1587,22 +1615,35 @@ mod tests {
     }
 
     #[test]
-    fn stale_paste_feedback_is_filtered_out_after_newer_paste_generation() {
-        let stale = PasteFeedback {
+    fn stale_paste_feedback_is_filtered_out_after_newer_paste_generation_or_external_copy() {
+        let stale_gen = PasteFeedback {
             paste_seq: 1,
+            expected_clip_seq: 50,
             is_error: true,
             uk: "Помилка 1".into(),
             en: "Error 1".into(),
         };
+        let stale_clip = PasteFeedback {
+            paste_seq: 2,
+            expected_clip_seq: 50,
+            is_error: true,
+            uk: "Помилка буфера".into(),
+            en: "Stale clip error".into(),
+        };
         let current = PasteFeedback {
             paste_seq: 2,
+            expected_clip_seq: 51,
             is_error: false,
             uk: "Інфо 2".into(),
             en: "Info 2".into(),
         };
-        assert!(latest_current_paste_feedback(vec![stale.clone()], 2).is_none());
-        let picked = latest_current_paste_feedback(vec![stale, current], 2).expect("current");
+        assert!(latest_current_paste_feedback(vec![stale_gen.clone()], 2, 50).is_none());
+        assert!(latest_current_paste_feedback(vec![stale_clip.clone()], 2, 51).is_none());
+        let picked =
+            latest_current_paste_feedback(vec![stale_gen, stale_clip, current], 2, 51)
+                .expect("current");
         assert_eq!(picked.paste_seq, 2);
+        assert_eq!(picked.expected_clip_seq, 51);
         assert!(!picked.is_error);
         assert_eq!(picked.en, "Info 2");
     }

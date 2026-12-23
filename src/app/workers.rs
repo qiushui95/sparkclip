@@ -21,6 +21,7 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct PasteFeedback {
     pub paste_seq: u64,
+    pub expected_clip_seq: u32,
     pub is_error: bool,
     pub uk: String,
     pub en: String,
@@ -379,6 +380,9 @@ fn spawn_ui_bridge(ui_ev_rx: mpsc::Receiver<ServiceEvent>, weak_app: slint::Weak
                             }
                             ServiceEvent::OpenEmoji => {
                                 app.invoke_section_changed("__open_emoji".into());
+                            }
+                            ServiceEvent::ShowSafeModeWarning => {
+                                app.invoke_section_changed("__show_safe_mode_warning".into());
                             }
                             ServiceEvent::PausedChanged(paused) => {
                                 app.invoke_section_changed(

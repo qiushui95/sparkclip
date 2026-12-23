@@ -57,6 +57,7 @@ pub enum ServiceEvent {
     ClipboardChanged(u64, u64, u64), // (capture_epoch, history_gen, privacy_gen)
     OpenClipboard,
     OpenEmoji,
+    ShowSafeModeWarning,
     PausedChanged(bool),
     ClearUnpinned,
     OpenSettings,
@@ -839,9 +840,10 @@ unsafe extern "system" fn wnd_proc(
                 }
                 MENU_RESUME => {
                     if crate::config::Config::is_safe_mode() {
-                        // Do not silently unpause capture in corrupted-config Safe Mode:
-                        // open the UI so the user can review/confirm privacy settings first.
-                        emit(ServiceEvent::OpenClipboard);
+                        // Do not silently unpause capture in corrupted-config Safe Mode,
+                        // and NEVER toggle-hide an already-open popup: always surface the
+                        // Safe Mode warning banner & toast (R4-01).
+                        emit(ServiceEvent::ShowSafeModeWarning);
                     } else {
                         let next = set_recording_paused(false);
                         modify_tray_icon(hwnd);

@@ -615,7 +615,18 @@ mod tests {
         assert_eq!(res_v010.config.lang, Language::Uk);
         assert_eq!(res_v010.config.history_limit, 500);
 
-        // 10. Explicit Safe Mode confirmation clears flag, persists cleanly, and exits Safe Mode
+        // 10. Failed Safe Mode confirmation (e.g. target path is a directory) MUST keep Safe Mode active
+        let mut failing = restarted.config.clone();
+        let bad_target = dir.path().join("unwritable_dir_target");
+        fs::create_dir_all(&bad_target).unwrap();
+        assert!(failing.confirm_safe_mode_to(&bad_target).is_err());
+        assert!(failing.needs_privacy_confirmation);
+        assert!(
+            Config::is_safe_mode(),
+            "Failed confirm_safe_mode_to must never exit Safe Mode"
+        );
+
+        // 11. Explicit Safe Mode confirmation clears flag, persists cleanly, and exits Safe Mode
         let mut confirmed = restarted.config;
         confirmed.history_limit = 250;
         confirmed.retention_days = 90;
