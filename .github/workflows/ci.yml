@@ -42,9 +42,11 @@ jobs:
 
       - name: Build release & run 1000-item benchmark
         shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
-          cargo build --release --locked
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bench-release.ps1 -ExePath target/release/sparkclip.exe
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bench-release.ps1 -ExePath target/x86_64-pc-windows-msvc/release/sparkclip.exe
 
       - name: Verify Inno Setup & WiX MSI installer builds
         shell: pwsh
@@ -56,7 +58,7 @@ jobs:
           }
           $ver = $Matches[1]
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/release/sparkclip.exe" "dist/sparkclip.exe" -Force
+          Copy-Item "target/x86_64-pc-windows-msvc/release/sparkclip.exe" "dist/sparkclip.exe" -Force
 
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
           if (-not $iscc) {
@@ -73,3 +75,13 @@ jobs:
           wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
           wix build -arch x64 -d "AppVersion=$ver.0" -d "ExePath=dist/sparkclip.exe" -d "RepoRoot=." -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -o "dist/SparkClip-v$ver-x64.msi" "installer/wix/sparkclip.wxs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sparkclip-windows-x64
+          retention-days: 7
+          path: |
+            dist/sparkclip.exe
+            dist/SparkClip-v*-x64.msi
+            dist/SparkClip-Setup-v*.exe

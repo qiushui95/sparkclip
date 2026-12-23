@@ -5,7 +5,10 @@ All notable changes to **SparkClip** are documented in this file.
 ## [0.1.4] - 2026-12-23
 
 ### Highlights
-Major **stability, privacy, and data-integrity hardening** release: fail-closed Safe Mode for corrupted/missing configs, race-free PNG & Undo lifecycle management, instant privacy-rule enforcement, atomic settings persistence, background Unicode search migration, and verified third-party notices.
+Major **stability, privacy, and data-integrity hardening** release, plus **native Windows emoji picker replacement (`Win+.` / `Win+;`)**, fail-closed Safe Mode for corrupted/missing configs, race-free PNG & Undo lifecycle management, instant privacy-rule enforcement, atomic settings persistence, background Unicode search migration, and verified third-party notices.
+
+### Features
+- **Native Windows Emoji Picker Replacement:** SparkClip now supports `Win+.` and `Win+;` shortcuts (enabled by default, opening directly to the Emoji tab), with an option in **Settings → General** to restore the built-in Windows emoji panel at any time.
 
 ### Privacy & Safe Mode Hardening
 - **Fail-Closed Safe Mode:** Detects corrupted, empty, truncated, or unexpectedly missing `config.toml` (when `history.db` already exists), creates a `.corrupt` backup, pauses clipboard capture, uses truly non-destructive unlimited defaults (`history_limit = 0`, `retention_days = 0`), and keeps Safe Mode active across restarts until explicitly confirmed from the always-visible warning banner.
@@ -22,7 +25,7 @@ Major **stability, privacy, and data-integrity hardening** release: fail-closed 
 - **Zero-Stall Unicode Search Migration:** Legacy databases upgrade `search_norm` incrementally in the background while read-only deep search works immediately for Cyrillic and apostrophe-normalized queries.
 
 ### Installers, Packaging & Compliance
-- **Installer Upgrade & Uninstall Polish:** Preserves user-chosen WiX MSI options and install directory across upgrades (including from `v0.1.3`), adds 3-state Inno Setup registry restoration on uninstall, and verifies both Inno Setup and WiX MSI builds in CI.
+- **Installer Upgrade & Uninstall Polish:** Preserves user-chosen WiX MSI installation options across upgrades (including from `v0.1.3`) and preserves custom install directories starting from `v0.1.4+` upgrades, adds 3-state Inno Setup registry restoration on uninstall, and verifies both Inno Setup and WiX MSI builds in CI.
 - **Verified Third-Party Notices:** Fixed `scripts/update-notices.ps1` to extract verbatim upstream copyright and license notices (never substituting Cargo `authors`) and fail loudly on missing notices, regenerating `THIRD_PARTY_NOTICES.md`.
 
 ---
