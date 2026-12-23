@@ -58,6 +58,7 @@ pub enum ServiceEvent {
     TogglePause,
     ClearUnpinned,
     OpenSettings,
+    HotkeyRegisterFailed(String),
     Quit,
 }
 
@@ -87,6 +88,7 @@ impl ParsedHotkey {
                 "win" | "meta" | "super" => win = true,
                 "period" | "." => vk = Some(0xBE), // VK_OEM_PERIOD
                 "comma" | "," => vk = Some(0xBC),  // VK_OEM_COMMA
+                "`" | "~" | "backquote" | "grave" | "tilde" => vk = Some(0xC0), // VK_OEM_3
                 "space" => vk = Some(0x20),
                 other => {
                     if other.len() == 1 {
@@ -394,8 +396,8 @@ unsafe fn apply_hotkeys(hwnd: HWND, ll_hook: &mut Option<HHOOK>) {
         if hk.win {
             HOOK_MAIN_KEY.store(hk.pack_u32(), Ordering::SeqCst);
             needs_hook = true;
-        } else {
-            let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_MAIN, hk.to_register_mods(), hk.vk);
+        } else if RegisterHotKey(Some(hwnd), HOTKEY_ID_MAIN, hk.to_register_mods(), hk.vk).is_err() {
+            emit(ServiceEvent::HotkeyRegisterFailed(main_s.clone()));
         }
     }
 
@@ -665,6 +667,19 @@ mod tests {
         let cs_v = ParsedHotkey::parse("Ctrl+Shift+V").unwrap();
         assert!(cs_v.ctrl && cs_v.shift && cs_v.vk == 'V' as u32);
 
+        let ctrl_grave = ParsedHotkey::parse("Ctrl+`").unwrap();
+        assert!(
+            ctrl_grave.ctrl
+                && !ctrl_grave.alt
+                && !ctrl_grave.shift
+                && !ctrl_grave.win
+                && ctrl_grave.vk == 0xC0
+        );
+        for alias in ["Ctrl+~", "Ctrl+Backquote", "Ctrl+Grave", "Ctrl+Tilde"] {
+            assert_eq!(ParsedHotkey::parse(alias), Some(ctrl_grave));
+        }
+
         assert!(ParsedHotkey::parse("V").is_none());
+        assert!(ParsedHotkey::parse("`").is_none());
     }
 }

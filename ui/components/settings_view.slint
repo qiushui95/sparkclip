@@ -186,6 +186,7 @@ export component SettingsView inherits VerticalLayout {
                     y: (parent.height - self.height) / 2;
                     text: pref-hotkey == "Win+V" ? "Win + V"
                         : pref-hotkey == "Alt+V" ? "Alt + V"
+                        : pref-hotkey == "Ctrl+`" ? "Ctrl + `"
                         : pref-hotkey;
                     clicked => { root.cycle-hotkey(); }
                 }

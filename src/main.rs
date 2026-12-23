@@ -1412,6 +1412,11 @@ fn main() -> Result<(), slint::PlatformError> {
                             ServiceEvent::OpenSettings => {
                                 app.invoke_section_changed("__open_settings".into());
                             }
+                            ServiceEvent::HotkeyRegisterFailed(hk) => {
+                                app.invoke_section_changed(
+                                    format!("__hotkey_failed:{hk}").into(),
+                                );
+                            }
                             ServiceEvent::Quit => {
                                 let _ = slint::quit_event_loop();
                             }
@@ -1503,6 +1508,17 @@ fn main() -> Result<(), slint::PlatformError> {
                     if app.get_has_unpinned() {
                         app.set_active_overlay("confirm-clear".into());
                     }
+                    return;
+                }
+                _ if s.starts_with("__hotkey_failed:") => {
+                    let hk = &s["__hotkey_failed:".len()..];
+                    let mut c = ctrl.borrow_mut();
+                    let msg = if c.is_uk() {
+                        format!("Гаряча клавіша {hk} вже зайнята іншою програмою")
+                    } else {
+                        format!("Hotkey {hk} is already in use by another app")
+                    };
+                    c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                     return;
                 }
                 "__ocr_done" => {
@@ -2193,6 +2209,7 @@ fn main() -> Result<(), slint::PlatformError> {
             c.config.hotkey = match c.config.hotkey.as_str() {
                 "Win+V" => "Alt+V".into(),
                 "Alt+V" => "Ctrl+Shift+V".into(),
+                "Ctrl+Shift+V" => "Ctrl+`".into(),
                 _ => "Win+V".into(),
             };
             let _ = c.config.save();
