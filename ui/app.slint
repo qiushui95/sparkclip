@@ -139,6 +139,9 @@ export component AppWindow inherits Window {
     in property <int> clips-total-count: 0;
     in property <length> clips-virtual-height: 0px;
     in property <length> clips-virtual-offset-y: 0px;
+    in property <string> selected-clip-kind: "";
+    in property <bool> selected-clip-is-json: false;
+    in property <bool> selected-clip-pinned: false;
     in property <[CategoryTabData]> picker-categories;
     in-out property <int> active-picker-category: 0;
     in property <[GlyphRowData]> picker-rows;
@@ -328,8 +331,8 @@ export component AppWindow inherits Window {
                 return reject;
             }
 
-            // Settings / Excluded / Shortcuts pages
-            if root.page == "settings" || root.page == "excluded" || root.page == "keys" {
+            // Settings / Excluded / Shortcuts / Update pages
+            if root.page == "settings" || root.page == "excluded" || root.page == "keys" || root.page == "update" {
                 return reject;
             }
 
@@ -1365,14 +1368,14 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if root.active-overlay == "context" && root.clips.length > 0 && root.selected-index < root.clips.length: ItemContextMenuOverlay {
+            if root.active-overlay == "context" && root.clips-total-count > 0 && root.selected-index >= 0 && root.selected-index < root.clips-total-count: ItemContextMenuOverlay {
                 anchor-x: root.context-x;
                 anchor-y: root.context-y;
-                is-image: root.clips[root.selected-index].kind == "image";
-                is-file: root.clips[root.selected-index].kind == "file";
-                is-url: root.clips[root.selected-index].kind == "url";
-                is-json: root.clips[root.selected-index].is-json;
-                is-pinned: root.clips[root.selected-index].pinned;
+                is-image: root.selected-clip-kind == "image";
+                is-file: root.selected-clip-kind == "file";
+                is-url: root.selected-clip-kind == "url";
+                is-json: root.selected-clip-is-json;
+                is-pinned: root.selected-clip-pinned;
                 paste(plain) => {
                     root.active-overlay = "";
                     root.paste-clip(root.selected-index, plain);

@@ -27,21 +27,13 @@ pub fn install_mode_label() -> &'static str {
     "Portable (.zip / .exe)"
 }
 
-/// Installs a privacy-safe local panic hook that records technical crash details
-/// (version, Windows build, thread, source location, panic message) into `crash.log`.
-/// Never records clipboard contents, database records, or user identity, and never
-/// sends anything over the network.
+/// Installs a privacy-safe local panic hook that records ONLY structured technical metadata
+/// (UTC time, version, Windows build, install mode, elevated flag, thread name, and source file:line).
+/// Raw panic payloads are intentionally omitted so user text (e.g. from string-slice errors) can never
+/// end up in `crash.log` or a prefilled issue URL. Never sends anything over the network.
 pub fn install_panic_hook() {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "unknown panic payload".to_string()
-        };
-
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -60,7 +52,6 @@ pub fn install_panic_hook() {
             is_running_elevated(),
             &thread,
             &location,
-            &message,
         );
 
         let _ = append_crash_entry(&Config::crash_log_path(), &entry);
@@ -68,7 +59,6 @@ pub fn install_panic_hook() {
     }));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_crash_entry(
     unix_secs: u64,
     version: &str,
@@ -77,7 +67,6 @@ fn format_crash_entry(
     elevated: bool,
     thread: &str,
     location: &str,
-    message: &str,
 ) -> String {
     let ts = format_utc_timestamp(unix_secs);
     format!(
@@ -87,8 +76,7 @@ fn format_crash_entry(
          OS: {os}\n\
          Install: {install_mode} (elevated={elevated})\n\
          Thread: {thread}\n\
-         Location: {location}\n\
-         Message: {message}\n\n"
+         Location: {location}\n\n"
     )
 }
 
@@ -264,7 +252,6 @@ mod tests {
             false,
             "main",
             "src/main.rs:10:5",
-            "first panic",
         );
         let e2 = format_crash_entry(
             1_700_000_060,
@@ -274,15 +261,14 @@ mod tests {
             true,
             "sparkclip-img",
             "src/storage/images.rs:42:9",
-            "second panic",
         );
 
         append_crash_entry(&path, &e1).expect("append e1");
         append_crash_entry(&path, &e2).expect("append e2");
 
         let latest = read_latest_crash_entry(&path).expect("latest entry");
-        assert!(latest.contains("second panic"));
-        assert!(!latest.contains("first panic"));
+        assert!(latest.contains("src/storage/images.rs:42:9"));
+        assert!(!latest.contains("src/main.rs:10:5"));
         assert!(latest.contains("elevated=true"));
 
         // Verify cap holds when flooded with many entries
@@ -294,15 +280,14 @@ mod tests {
                 "MSI installer",
                 false,
                 "main",
-                "src/main.rs:99:1",
-                &format!("flood panic #{i}"),
+                &format!("src/main.rs:{}:1", 100 + i),
             );
             append_crash_entry(&path, &entry).expect("append flood");
         }
         let len = fs::metadata(&path).expect("meta").len() as usize;
         assert!(len <= MAX_CRASH_LOG_BYTES);
         let newest = read_latest_crash_entry(&path).expect("newest");
-        assert!(newest.contains("flood panic #249"));
+        assert!(newest.contains("src/main.rs:349:1"));
     }
 
     #[test]
@@ -311,12 +296,12 @@ mod tests {
             "0.1.3",
             "Windows 11 24H2 (Build 26100.3476)",
             "MSI installer",
-            Some("--- SparkClip Crash ---\nMessage: boom"),
+            Some("--- SparkClip Crash ---\nLocation: src/main.rs:42:9"),
         );
         assert!(url.starts_with("https://github.com/rostikowb/sparkclip/issues/new?template=bug_report.yml"));
         assert!(url.contains("&version=v0.1.3"));
         assert!(url.contains("&os=Windows%2011%2024H2%20%28Build%2026100.3476%29"));
         assert!(url.contains("&install_mode=MSI%20installer"));
-        assert!(url.contains("&logs=---%20SparkClip%20Crash%20---%0AMessage%3A%20boom"));
+        assert!(url.contains("&logs=---%20SparkClip%20Crash%20---%0ALocation%3A%20src%2Fmain.rs%3A42%3A9"));
     }
 }
