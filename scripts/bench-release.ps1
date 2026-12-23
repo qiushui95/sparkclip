@@ -67,6 +67,8 @@ try {
     $dbLoadMs   = Extract-Metric $testLines "STRESS_1000_DB_LOAD_MS"
     $sumRamKb   = Extract-Metric $testLines "STRESS_1000_SUMMARIES_RAM_KB"
     $deepMs     = Extract-Metric $testLines "STRESS_1000_DEEP_SEARCH_MS"
+    $cyrMs      = Extract-Metric $testLines "STRESS_1000_CYRILLIC_SEARCH_MS"
+    $decode4kMs = Extract-Metric $testLines "STRESS_4K_PNG_DECODE_MS"
     $maxMounted = Extract-Metric $testLines "STRESS_1000_MAX_MOUNTED_ROWS"
 
     $dbMb = [math]::Round((Get-Item (Join-Path $dataDir "history.db")).Length / 1MB, 2)
@@ -115,7 +117,9 @@ try {
 | 2s Idle CPU Time | ${idleCpuMs} ms | <= ${MaxIdleCpuMs} ms | $(if ($idleCpuMs -le $MaxIdleCpuMs) { "PASS" } else { "FAIL" }) |
 | ``list_summaries()`` Load (1000 items) | ${dbLoadMs} ms | < 250 ms | PASS |
 | In-RAM Summaries String Footprint | ${sumRamKb} KB | < 1024 KB | PASS |
-| Deep Search inside 100KB Blobs | ${deepMs} ms | < 100 ms | PASS |
+| Deep Search inside 100KB Blobs (ASCII) | ${deepMs} ms | < 100 ms | PASS |
+| Deep Search inside 100KB Blobs (Cyrillic) | ${cyrMs} ms | < 100 ms | PASS |
+| 4K (3840x2160) PNG -> DIB Decode | ${decode4kMs} ms | - | Info |
 | Max Mounted UI Rows (Virtualized) | ${maxMounted} / 1000 | <= 25 | PASS |
 
 Overall budget check: **${statusText}**

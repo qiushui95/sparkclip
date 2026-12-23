@@ -115,7 +115,8 @@ begin
   begin
     CfgDir := ExpandConstant('{userappdata}\SparkClip');
     CfgFile := CfgDir + '\config.toml';
-    if not FileExists(CfgFile) then
+    { Only create initial config.toml on true fresh install (never overwrite missing config when history.db exists) }
+    if (not FileExists(CfgFile)) and (not FileExists(ExpandConstant('{localappdata}\SparkClip\history.db'))) then
     begin
       ForceDirectories(CfgDir);
       if ActiveLanguage = 'ukrainian' then

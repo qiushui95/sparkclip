@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// When true, `Config::load_checked()` encountered a corrupted, empty, or unexpectedly missing
+/// `config.toml` alongside an existing database. In safe mode, implicit `Config::save()` calls
+/// (e.g. recent emoji, theme, update timestamps) never overwrite `config.toml` with defaults.
+static CONFIG_SAFE_MODE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -289,7 +295,13 @@ impl Config {
     }
 
     pub fn load_checked() -> ConfigLoadResult {
-        Self::load_checked_from(&Self::config_path(), Some(&Self::db_path()))
+        let res = Self::load_checked_from(&Self::config_path(), Some(&Self::db_path()));
+        CONFIG_SAFE_MODE.store(res.corrupted, Ordering::SeqCst);
+        res
+    }
+
+    pub fn is_safe_mode() -> bool {
+        CONFIG_SAFE_MODE.load(Ordering::SeqCst)
     }
 
     pub fn load() -> Self {
@@ -317,8 +329,20 @@ impl Config {
         Ok(())
     }
 
+    /// Saves config atomically unless running in corrupted-config safe mode (prevents implicit
+    /// saves like recent emoji or update checks from overwriting a damaged config with defaults).
     pub fn save(&self) -> std::io::Result<()> {
+        if CONFIG_SAFE_MODE.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         self.save_to(&Self::config_path())
+    }
+
+    /// Explicitly persists user-confirmed settings and exits safe mode ONLY if the atomic write succeeds.
+    pub fn save_explicit(&self) -> std::io::Result<()> {
+        self.save_to(&Self::config_path())?;
+        CONFIG_SAFE_MODE.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn push_recent_emoji(&mut self, glyph: &str) {

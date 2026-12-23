@@ -52,7 +52,7 @@ const MENU_QUIT: usize = 1005;
 
 #[derive(Debug, Clone)]
 pub enum ServiceEvent {
-    ClipboardChanged(u64),
+    ClipboardChanged(u64, u64), // (capture_epoch, history_gen)
     OpenClipboard,
     OpenEmoji,
     PausedChanged(bool),
@@ -178,6 +178,7 @@ static CURRENT_KEYS: std::sync::Mutex<(String, String, bool)> =
 
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static CAPTURE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static HISTORY_GEN: AtomicU64 = AtomicU64::new(0);
 static HOOK_MAIN_HELD: AtomicBool = AtomicBool::new(false);
 static HOOK_EMOJI_CUSTOM_HELD: AtomicBool = AtomicBool::new(false);
 static HOOK_WIN_DOT_HELD: AtomicBool = AtomicBool::new(false);
@@ -198,6 +199,14 @@ pub fn is_recording_paused() -> bool {
 
 pub fn current_capture_epoch() -> u64 {
     CAPTURE_EPOCH.load(Ordering::SeqCst)
+}
+
+pub fn current_history_gen() -> u64 {
+    HISTORY_GEN.load(Ordering::SeqCst)
+}
+
+pub fn bump_history_gen() -> u64 {
+    HISTORY_GEN.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 pub fn set_recording_paused(paused: bool) {
@@ -696,7 +705,8 @@ unsafe extern "system" fn wnd_proc(
         WM_CLIPBOARDUPDATE => {
             if !TRAY_PAUSED.load(Ordering::SeqCst) {
                 let epoch = CAPTURE_EPOCH.load(Ordering::SeqCst);
-                emit(ServiceEvent::ClipboardChanged(epoch));
+                let hgen = HISTORY_GEN.load(Ordering::SeqCst);
+                emit(ServiceEvent::ClipboardChanged(epoch, hgen));
             }
             LRESULT(0)
         }

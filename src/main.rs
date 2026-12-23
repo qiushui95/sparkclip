@@ -13,20 +13,24 @@ use crate::search::catalog::{find_glyph, GlyphGroup, GlyphItem, EMOJI_GROUPS, SY
 use crate::search::fuzzy::{match_score, normalize};
 use crate::storage::classifier::{parse_css_color, split_url, ClipKind};
 use crate::storage::db::{ClipRecord, ClipSummary, Database};
-use crate::storage::images::{dib_to_rgba, load_png_as_dib, save_rgba_image};
+use crate::storage::images::{compute_image_hash, dib_to_rgba, load_png_as_dib, save_rgba_image};
 use crate::transform::{apply_transform, is_valid_json, TransformKind};
 use crate::updater::{
     download_and_launch_update, fetch_latest_release, handle_cli_apply_update, ReleaseInfo,
     CURRENT_VERSION,
 };
-use crate::win32::clipboard::{read_clipboard, write_dib, write_files, write_text, ClipboardPayload};
+use crate::win32::clipboard::{
+    current_clipboard_seq, read_clipboard, write_dib, write_dib_if_seq_unchanged, write_files,
+    write_text, ClipboardPayload,
+};
 use crate::win32::ocr::recognize_image_file;
 use crate::win32::paste::{capture_foreground_window, paste_into_window};
 use crate::win32::save_dialog::save_png_dialog;
 use crate::win32::service::{
-    acquire_single_instance, acquire_single_instance_with_wait, current_capture_epoch,
-    is_recording_paused, request_existing_instance_quit, set_recording_paused,
-    start_background_service, ServiceEvent, ServiceHandle,
+    acquire_single_instance, acquire_single_instance_with_wait, bump_history_gen,
+    current_capture_epoch, current_history_gen, is_recording_paused,
+    request_existing_instance_quit, set_recording_paused, start_background_service, ServiceEvent,
+    ServiceHandle,
 };
 use crate::win32::system::{
     install_elevated_task, is_autostart_enabled, is_elevated_task_enabled,
@@ -46,7 +50,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -160,16 +164,15 @@ struct Controller {
     preview_item: Option<ClipRecord>,
 
     pending_undo: Option<ClipRecord>,
+    pending_undo_image: Arc<Mutex<Option<String>>>,
     thumb_cache: LruThumbCache,
     latest_release: Option<ReleaseInfo>,
     draft_limit: Option<usize>,
     draft_days: Option<u32>,
-    config_corrupted: Arc<AtomicBool>,
     shared_cfg: SharedServiceCfg,
     in_flight_images: Arc<Mutex<HashSet<String>>>,
     ocr_seq: u64,
     paste_seq: Arc<AtomicU64>,
-    history_gen: Arc<AtomicU64>,
 
     notice_timer: Timer,
     focus_timer: Timer,
@@ -182,10 +185,9 @@ impl Controller {
         config: Config,
         db: Arc<Mutex<Database>>,
         service: ServiceHandle,
-        history_gen: Arc<AtomicU64>,
-        config_corrupted: Arc<AtomicBool>,
         shared_cfg: SharedServiceCfg,
         in_flight_images: Arc<Mutex<HashSet<String>>>,
+        pending_undo_image: Arc<Mutex<Option<String>>>,
     ) -> Self {
         let mut views = HashMap::new();
         for s in ["history", "pinned", "emoji", "symbols"] {
@@ -217,20 +219,34 @@ impl Controller {
             picker_group_offsets: Vec::new(),
             preview_item: None,
             pending_undo: None,
+            pending_undo_image,
             thumb_cache: LruThumbCache::new(64),
             latest_release: None,
             draft_limit: None,
             draft_days: None,
-            config_corrupted,
             shared_cfg,
             in_flight_images,
             ocr_seq: 0,
             paste_seq: Arc::new(AtomicU64::new(0)),
-            history_gen,
             notice_timer: Timer::default(),
             focus_timer: Timer::default(),
             trim_timer: Timer::default(),
         }
+    }
+
+    fn set_pending_undo(&mut self, rec: Option<ClipRecord>) {
+        if let Ok(mut slot) = self.pending_undo_image.lock() {
+            *slot = rec.as_ref().and_then(|r| r.image_path.clone());
+        }
+        self.pending_undo = rec;
+    }
+
+    fn take_pending_undo(&mut self) -> Option<ClipRecord> {
+        let old = self.pending_undo.take();
+        if let Ok(mut slot) = self.pending_undo_image.lock() {
+            *slot = None;
+        }
+        old
     }
 
     fn is_uk(&self) -> bool {
@@ -396,15 +412,19 @@ impl Controller {
         if next_limit.is_none() && next_days.is_none() {
             return;
         }
+        let mut candidate = self.config.clone();
         if let Some(l) = next_limit {
-            self.config.history_limit = l;
+            candidate.history_limit = l;
         }
         if let Some(d) = next_days {
-            self.config.retention_days = d;
+            candidate.retention_days = d;
         }
-        // User explicitly confirmed new retention settings -> exit corrupted safe mode and commit once
-        self.config_corrupted.store(false, Ordering::SeqCst);
-        let _ = self.config.save();
+        // Only apply destructive pruning if persisting the new config atomically succeeds!
+        if candidate.save_explicit().is_err() {
+            self.sync_settings_props_light(app);
+            return;
+        }
+        self.config = candidate;
         if let Ok(mut g) = self.shared_cfg.lock() {
             g.2 = self.config.history_limit;
             g.3 = self.config.retention_days;
@@ -816,7 +836,7 @@ impl Controller {
                 }
                 if let Some(rc) = ctrl_weak.upgrade() {
                     let mut c = rc.borrow_mut();
-                    if let Some(old) = c.pending_undo.take() {
+                    if let Some(old) = c.take_pending_undo() {
                         c.cleanup_undo_record(&old);
                     }
                 }
@@ -827,7 +847,7 @@ impl Controller {
         self.notice_timer.stop();
         app.set_notice_visible(false);
         app.set_notice_has_undo(false);
-        if let Some(old) = self.pending_undo.take() {
+        if let Some(old) = self.take_pending_undo() {
             self.cleanup_undo_record(&old);
         }
     }
@@ -968,15 +988,16 @@ impl Controller {
         if !plain && rec.kind == ClipKind::Image {
             let img_path = rec.image_path.clone();
             let paste_seq_ref = Arc::clone(&self.paste_seq);
+            let initial_clip_seq = current_clipboard_seq();
             self.hide_popup_window(app);
             if let Some(path) = img_path {
                 std::thread::spawn(move || {
                     if let Some(dib) = load_png_as_dib(Path::new(&path)) {
-                        // Cancel stale async image decode if user started another paste
+                        // Cancel stale async image decode if user started another paste or copied new data
                         if paste_seq_ref.load(Ordering::SeqCst) != my_paste_seq {
                             return;
                         }
-                        if let Some(written_seq) = write_dib(&dib)
+                        if let Some(written_seq) = write_dib_if_seq_unchanged(&dib, initial_clip_seq)
                             && prev != 0
                         {
                             let _ = paste_into_window(prev, written_seq);
@@ -1376,7 +1397,6 @@ fn main() -> Result<(), slint::PlatformError> {
     dcomp_backend::install()?;
 
     let load_res = Config::load_checked();
-    let config_corrupted = Arc::new(AtomicBool::new(load_res.corrupted));
     let mut config = load_res.config;
     config.elevated_mode = is_running_elevated() || config.elevated_mode;
     config.startup = is_autostart_enabled() || config.elevated_mode;
@@ -1386,9 +1406,9 @@ fn main() -> Result<(), slint::PlatformError> {
             .expect("Failed to open SparkClip SQLite database"),
     ));
 
-    // Initial retention prune (skipped if config was corrupted!) + fail-closed orphan PNG cleanup
+    // Initial retention prune (skipped in corrupted-config safe mode!) + fail-closed orphan PNG cleanup
     if let Ok(d) = db.lock() {
-        if !config_corrupted.load(Ordering::SeqCst) {
+        if !Config::is_safe_mode() {
             let _ = d.prune(config.history_limit, config.retention_days);
         }
         let _ = d.cleanup_orphaned_images();
@@ -1401,8 +1421,8 @@ fn main() -> Result<(), slint::PlatformError> {
     type UpdateMailbox = Arc<Mutex<Option<(bool, Result<Option<ReleaseInfo>, String>)>>>;
     let ocr_mailbox: OcrMailbox = Arc::new(Mutex::new(VecDeque::new()));
     let update_mailbox: UpdateMailbox = Arc::new(Mutex::new(None));
-    let history_gen = Arc::new(AtomicU64::new(0));
     let in_flight_images: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let pending_undo_image: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     // Bounded off-thread image encoder so rapid 4K screenshots never stall UI or blow up RAM
     let (img_tx, img_rx) = mpsc::sync_channel::<(Vec<u8>, String, u64, u64)>(8);
@@ -1416,9 +1436,8 @@ fn main() -> Result<(), slint::PlatformError> {
         config.retention_days,
     )));
     let cfg_for_img = Arc::clone(&shared_cfg_for_service);
-    let gen_for_img = Arc::clone(&history_gen);
-    let corrupted_for_img = Arc::clone(&config_corrupted);
     let in_flight_for_img = Arc::clone(&in_flight_images);
+    let undo_img_for_worker = Arc::clone(&pending_undo_image);
 
     std::thread::Builder::new()
         .name("sparkclip-img".into())
@@ -1426,70 +1445,83 @@ fn main() -> Result<(), slint::PlatformError> {
             while let Ok((dib_bytes, source_app, job_gen, job_epoch)) = img_rx.recv() {
                 if is_recording_paused()
                     || current_capture_epoch() != job_epoch
-                    || gen_for_img.load(Ordering::SeqCst) != job_gen
+                    || current_history_gen() != job_gen
                 {
                     continue;
                 }
-                if let Some(rgba) = dib_to_rgba(&dib_bytes)
-                    && let Ok(saved) = save_rgba_image(&rgba, &images_dir)
-                {
-                    let full_str = saved.full_path.to_string_lossy().to_string();
+                if let Some(rgba) = dib_to_rgba(&dib_bytes) {
+                    // Register path BEFORE save_rgba_image so Undo timers never race with file existence checks
+                    let pre_hash = compute_image_hash(&rgba);
+                    let pre_full_str = images_dir
+                        .join(format!("{pre_hash}.png"))
+                        .to_string_lossy()
+                        .to_string();
                     if let Ok(mut set) = in_flight_for_img.lock() {
-                        set.insert(full_str.clone());
+                        set.insert(pre_full_str.clone());
                     }
 
-                    let inserted = if let Ok(d) = db_for_img.lock() {
-                        // Re-check generation & pause epoch INSIDE the DB lock (same critical section as Clear)
-                        if is_recording_paused()
-                            || current_capture_epoch() != job_epoch
-                            || gen_for_img.load(Ordering::SeqCst) != job_gen
-                        {
-                            let tmp = ClipRecord {
-                                id: 0,
-                                content_hash: saved.content_hash,
-                                kind: ClipKind::Image,
-                                text_content: String::new(),
-                                source_app: String::new(),
-                                language: None,
-                                image_path: Some(full_str.clone()),
-                                thumb_path: Some(saved.thumb_path.to_string_lossy().to_string()),
-                                image_width: 0,
-                                image_height: 0,
-                                byte_size: 0,
-                                file_dir: None,
-                                files: Vec::new(),
-                                pinned: false,
-                                created_at: 0,
-                                updated_at: 0,
-                            };
-                            d.cleanup_image_files_if_unreferenced(&tmp);
-                            false
-                        } else {
-                            let ok = d
-                                .insert_image(
-                                    &saved.content_hash,
-                                    &saved.full_path,
-                                    &saved.thumb_path,
-                                    saved.width,
-                                    saved.height,
-                                    saved.byte_size,
-                                    &source_app,
-                                )
-                                .is_ok();
-                            if ok
-                                && !corrupted_for_img.load(Ordering::SeqCst)
-                                && let Ok(c) = cfg_for_img.lock()
+                    let inserted = if let Ok(saved) = save_rgba_image(&rgba, &images_dir) {
+                        let full_str = saved.full_path.to_string_lossy().to_string();
+                        if let Ok(d) = db_for_img.lock() {
+                            // Re-check generation & pause epoch INSIDE the DB lock (same critical section as Clear)
+                            if is_recording_paused()
+                                || current_capture_epoch() != job_epoch
+                                || current_history_gen() != job_gen
                             {
-                                let _ = d.prune(c.2, c.3);
+                                let owned_by_undo = undo_img_for_worker
+                                    .lock()
+                                    .is_ok_and(|u| u.as_deref() == Some(full_str.as_str()));
+                                if !owned_by_undo {
+                                    let tmp = ClipRecord {
+                                        id: 0,
+                                        content_hash: saved.content_hash,
+                                        kind: ClipKind::Image,
+                                        text_content: String::new(),
+                                        source_app: String::new(),
+                                        language: None,
+                                        image_path: Some(full_str),
+                                        thumb_path: Some(saved.thumb_path.to_string_lossy().to_string()),
+                                        image_width: 0,
+                                        image_height: 0,
+                                        byte_size: 0,
+                                        file_dir: None,
+                                        files: Vec::new(),
+                                        pinned: false,
+                                        created_at: 0,
+                                        updated_at: 0,
+                                    };
+                                    d.cleanup_image_files_if_unreferenced(&tmp);
+                                }
+                                false
+                            } else {
+                                let ok = d
+                                    .insert_image(
+                                        &saved.content_hash,
+                                        &saved.full_path,
+                                        &saved.thumb_path,
+                                        saved.width,
+                                        saved.height,
+                                        saved.byte_size,
+                                        &source_app,
+                                    )
+                                    .is_ok();
+                                if ok
+                                    && !Config::is_safe_mode()
+                                    && let Ok(c) = cfg_for_img.lock()
+                                {
+                                    let _ = d.prune(c.2, c.3);
+                                }
+                                ok
                             }
-                            ok
+                        } else {
+                            false
                         }
                     } else {
                         false
                     };
 
                     if let Ok(mut set) = in_flight_for_img.lock() {
-                        set.remove(&full_str);
+                        set.remove(&pre_full_str);
                     }
 
                     if inserted {
@@ -1509,8 +1541,6 @@ fn main() -> Result<(), slint::PlatformError> {
     let (ui_ev_tx, ui_ev_rx) = mpsc::channel::<ServiceEvent>();
     let db_for_clip = Arc::clone(&db);
     let cfg_for_clip = Arc::clone(&shared_cfg_for_service);
-    let gen_for_clip = Arc::clone(&history_gen);
-    let corrupted_for_clip = Arc::clone(&config_corrupted);
     let ui_ev_tx_clone = ui_ev_tx.clone();
 
     let service = start_background_service(
@@ -1519,17 +1549,22 @@ fn main() -> Result<(), slint::PlatformError> {
         config.replace_win_emoji,
         config.lang == Language::Uk,
         move |ev| match ev {
-            ServiceEvent::ClipboardChanged(ev_epoch) => {
-                if is_recording_paused() || current_capture_epoch() != ev_epoch {
+            ServiceEvent::ClipboardChanged(ev_epoch, ev_gen) => {
+                if is_recording_paused()
+                    || current_capture_epoch() != ev_epoch
+                    || current_history_gen() != ev_gen
+                {
                     return;
                 }
-                let cur_gen = gen_for_clip.load(Ordering::SeqCst);
                 let (ignore_pw, excluded, limit, days) = cfg_for_clip
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or((true, vec![], 500, 30));
                 if let Some(payload) = read_clipboard(ignore_pw, &excluded) {
-                    if is_recording_paused() || current_capture_epoch() != ev_epoch {
+                    if is_recording_paused()
+                        || current_capture_epoch() != ev_epoch
+                        || current_history_gen() != ev_gen
+                    {
                         return;
                     }
                     match payload {
@@ -1538,15 +1573,15 @@ fn main() -> Result<(), slint::PlatformError> {
                             if let Ok(d) = db_for_clip.lock()
                                 && !is_recording_paused()
                                 && current_capture_epoch() == ev_epoch
-                                && gen_for_clip.load(Ordering::SeqCst) == cur_gen
+                                && current_history_gen() == ev_gen
                             {
                                 wrote = d.insert_text(&text, &source_app).is_ok();
-                                if wrote && !corrupted_for_clip.load(Ordering::SeqCst) {
+                                if wrote && !Config::is_safe_mode() {
                                     let _ = d.prune(limit, days);
                                 }
                             }
                             if wrote {
-                                let _ = ui_ev_tx_clone.send(ServiceEvent::ClipboardChanged(ev_epoch));
+                                let _ = ui_ev_tx_clone.send(ServiceEvent::ClipboardChanged(ev_epoch, ev_gen));
                             }
                         }
                         ClipboardPayload::Files { paths, source_app } => {
@@ -1554,19 +1589,19 @@ fn main() -> Result<(), slint::PlatformError> {
                             if let Ok(d) = db_for_clip.lock()
                                 && !is_recording_paused()
                                 && current_capture_epoch() == ev_epoch
-                                && gen_for_clip.load(Ordering::SeqCst) == cur_gen
+                                && current_history_gen() == ev_gen
                             {
                                 wrote = d.insert_files(&paths, &source_app).is_ok();
-                                if wrote && !corrupted_for_clip.load(Ordering::SeqCst) {
+                                if wrote && !Config::is_safe_mode() {
                                     let _ = d.prune(limit, days);
                                 }
                             }
                             if wrote {
-                                let _ = ui_ev_tx_clone.send(ServiceEvent::ClipboardChanged(ev_epoch));
+                                let _ = ui_ev_tx_clone.send(ServiceEvent::ClipboardChanged(ev_epoch, ev_gen));
                             }
                         }
                         ClipboardPayload::Dib { bytes, source_app } => {
-                            let _ = img_tx.try_send((bytes, source_app, cur_gen, ev_epoch));
+                            let _ = img_tx.try_send((bytes, source_app, ev_gen, ev_epoch));
                         }
                     }
                 }
@@ -1581,10 +1616,9 @@ fn main() -> Result<(), slint::PlatformError> {
         config,
         db,
         service,
-        Arc::clone(&history_gen),
-        Arc::clone(&config_corrupted),
         Arc::clone(&shared_cfg_for_service),
         Arc::clone(&in_flight_images),
+        Arc::clone(&pending_undo_image),
     )));
 
     // Keep background service notified via Slint event loop wakeup
@@ -1599,7 +1633,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak.upgrade() {
                         match ev {
-                            ServiceEvent::ClipboardChanged(_) => {
+                            ServiceEvent::ClipboardChanged(_, _) => {
                                 app.invoke_section_changed("__clipboard_updated".into());
                             }
                             ServiceEvent::OpenClipboard => {
@@ -1729,11 +1763,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 }
                 "__pause_on" | "__pause_off" => {
-                    let next = s == "__pause_on";
+                    // Single source of truth is the Win32 atomic; UI reflects current state without re-applying stale transitions
+                    let actual = is_recording_paused();
                     let mut c = ctrl.borrow_mut();
-                    c.paused = next;
-                    set_recording_paused(next);
-                    app.set_paused(next);
+                    c.paused = actual;
+                    app.set_paused(actual);
                     return;
                 }
                 "__ocr_done" => {
@@ -1791,7 +1825,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let payload = update_mailbox_done.lock().ok().and_then(|mut g| g.take());
                     let Some((manual, res)) = payload else { return };
                     let mut c = ctrl.borrow_mut();
-                    if res.is_ok() && !c.config_corrupted.load(Ordering::SeqCst) {
+                    if res.is_ok() {
                         c.config.last_update_check = Database::now_secs();
                         let _ = c.config.save();
                     }
@@ -2167,7 +2201,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 c.shown_clips.get(idx.max(0) as usize).map(|r| r.id)
             };
             let Some(id) = id_opt else { return };
-            if let Some(old) = c.pending_undo.take() {
+            if let Some(old) = c.take_pending_undo() {
                 c.cleanup_undo_record(&old);
             }
             let deleted = c
@@ -2177,7 +2211,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .and_then(|d| d.delete_by_id(id).ok())
                 .flatten();
             if let Some(rec) = deleted {
-                c.pending_undo = Some(rec);
+                c.set_pending_undo(Some(rec));
                 c.reload_from_db();
                 if app.get_page().as_str() == "preview" {
                     c.preview_item = None;
@@ -2198,7 +2232,7 @@ fn main() -> Result<(), slint::PlatformError> {
         app.on_undo_delete(move || {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
-            if let Some(rec) = c.pending_undo.take() {
+            if let Some(rec) = c.take_pending_undo() {
                 let restored_id = rec.id;
                 if let Ok(d) = c.db.lock() {
                     let _ = d.restore_record(&rec);
@@ -2337,7 +2371,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .ok()
                 .and_then(|d| {
                     // Bump generation INSIDE the DB lock so concurrent workers cannot interleave stale INSERTs
-                    c.history_gen.fetch_add(1, Ordering::SeqCst);
+                    bump_history_gen();
                     d.clear_unpinned().ok()
                 })
                 .unwrap_or(0);
@@ -2947,6 +2981,105 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 .to_string();
                 c.show_notice(&app, msg, !copied, false, app.as_weak(), &ctrl);
+            }
+        });
+    }
+
+    // === ID-BOUND CONTEXT MENU ACTIONS (immune to list shifts / search edits while menu is open) ===
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let weak = app.as_weak();
+        app.on_context_action(move |clip_id, action| {
+            let Some(app) = weak.upgrade() else { return };
+            let target_id = {
+                let c = ctrl.borrow();
+                if clip_id > 0 {
+                    Some(clip_id as i64)
+                } else {
+                    c.shown_clips.get(c.view().selected_index).map(|s| s.id)
+                }
+            };
+            let Some(id) = target_id else { return };
+            let act = action.as_str();
+
+            if act == "paste" || act == "paste-plain" {
+                let rec = ctrl.borrow().load_full_record(id);
+                if let Some(rec) = rec {
+                    ctrl.borrow_mut()
+                        .paste_clip_record(&app, rec, act == "paste-plain", &ctrl);
+                }
+            } else if act == "preview" {
+                let rec = ctrl.borrow().load_full_record(id);
+                if let Some(rec) = rec {
+                    ctrl.borrow_mut().open_preview_for(&app, rec);
+                }
+            } else if act == "open-url" {
+                let url_opt = ctrl
+                    .borrow()
+                    .load_full_record(id)
+                    .filter(|r| r.kind == ClipKind::Url)
+                    .map(|r| r.text_content);
+                if let Some(url) = url_opt {
+                    ctrl.borrow_mut().hide_popup_window(&app);
+                    open_shell_path(url.trim());
+                }
+            } else if act == "copy" {
+                let mut c = ctrl.borrow_mut();
+                let ok = c
+                    .load_full_record(id)
+                    .map(|r| c.write_clip_to_clipboard(&r, false).is_some())
+                    .unwrap_or(false);
+                let msg = if ok {
+                    c.t("Скопійовано", "Copied").to_string()
+                } else {
+                    c.t("Не вдалося скопіювати", "Copy failed").to_string()
+                };
+                c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
+            } else if act == "toggle-pin" {
+                let mut c = ctrl.borrow_mut();
+                let pinned_now = c
+                    .db
+                    .lock()
+                    .ok()
+                    .and_then(|d| d.toggle_pin(id).ok())
+                    .unwrap_or(false);
+                c.reload_from_db();
+                c.render_current_section(&app);
+                let msg = if pinned_now {
+                    c.t("Закріплено", "Pinned").to_string()
+                } else {
+                    c.t("Відкріплено", "Unpinned").to_string()
+                };
+                c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+                app.invoke_focus_search();
+            } else if act == "delete" {
+                let mut c = ctrl.borrow_mut();
+                if let Some(old) = c.take_pending_undo() {
+                    c.cleanup_undo_record(&old);
+                }
+                let deleted = c
+                    .db
+                    .lock()
+                    .ok()
+                    .and_then(|d| d.delete_by_id(id).ok())
+                    .flatten();
+                if let Some(rec) = deleted {
+                    c.set_pending_undo(Some(rec));
+                    c.reload_from_db();
+                    c.render_current_section(&app);
+                    let msg = c.t("Запис видалено", "Item deleted").to_string();
+                    c.show_notice(&app, msg, false, true, app.as_weak(), &ctrl);
+                    app.invoke_focus_search();
+                }
+            } else if let Some(kind_s) = act.strip_prefix("transform:")
+                && let Some(kind) = TransformKind::from_str(kind_s)
+            {
+                let src = ctrl.borrow().load_full_record(id).map(|r| r.text_content);
+                if let Some(text) = src
+                    && let Some(transformed) = apply_transform(&text, kind)
+                {
+                    ctrl.borrow_mut().paste_text_and_hide(&app, &transformed);
+                }
             }
         });
     }

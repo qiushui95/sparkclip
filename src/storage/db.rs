@@ -147,20 +147,36 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_clips_pinned ON clips(pinned, updated_at DESC);
             ",
         )?;
-        let _ = conn.execute(
-            "ALTER TABLE clips ADD COLUMN is_json INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE clips ADD COLUMN search_norm TEXT NOT NULL DEFAULT ''",
-            [],
-        );
+        if !Self::table_has_column(&conn, "is_json")? {
+            conn.execute(
+                "ALTER TABLE clips ADD COLUMN is_json INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::table_has_column(&conn, "search_norm")? {
+            conn.execute(
+                "ALTER TABLE clips ADD COLUMN search_norm TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        let _ = conn.pragma_update(None, "user_version", 2);
 
         Ok(Self {
             conn,
             db_path: db_path.to_path_buf(),
             images_dir: images_dir.to_path_buf(),
         })
+    }
+
+    fn table_has_column(conn: &Connection, col_name: &str) -> rusqlite::Result<bool> {
+        let mut stmt = conn.prepare("PRAGMA table_info(clips)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols {
+            if col?.eq_ignore_ascii_case(col_name) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn now_secs() -> i64 {
@@ -344,22 +360,31 @@ impl Database {
             return Ok(HashSet::new());
         }
 
-        // One-time lazy backfill for any legacy v0.1.3 rows >512 chars that lack `search_norm`
-        let missing: Vec<(i64, String)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, text_content FROM clips WHERE length(text_content) > 512 AND search_norm = ''",
-            )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            rows.filter_map(Result::ok).collect()
-        };
-        if !missing.is_empty() {
-            let mut upd = self
-                .conn
-                .prepare("UPDATE clips SET search_norm = ?1 WHERE id = ?2")?;
-            for (id, txt) in missing {
-                let norm = crate::search::fuzzy::normalize(&txt);
-                let _ = upd.execute(params![norm, id]);
+        // Bounded batched backfill (25 rows per transaction) for legacy v0.1.3 rows >512 chars
+        loop {
+            let batch: Vec<(i64, String)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, text_content FROM clips WHERE length(text_content) > 512 AND search_norm = '' LIMIT 25",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                out
+            };
+            if batch.is_empty() {
+                break;
             }
+            let tx = self.conn.unchecked_transaction()?;
+            {
+                let mut upd = tx.prepare("UPDATE clips SET search_norm = ?1 WHERE id = ?2")?;
+                for (id, txt) in batch {
+                    let norm = crate::search::fuzzy::normalize(&txt);
+                    upd.execute(params![norm, id])?;
+                }
+            }
+            tx.commit()?;
         }
 
         // Fast indexed SQLite scan over pre-normalized Unicode text (handles Cyrillic + apostrophes in ~5 ms)
@@ -416,12 +441,25 @@ impl Database {
         } else {
             Some(rec.files.join("\n"))
         };
+        let is_json = if matches!(rec.kind, ClipKind::Text | ClipKind::Code)
+            && rec.text_content.len() <= 512 * 1024
+            && is_valid_json(&rec.text_content)
+        {
+            1i64
+        } else {
+            0i64
+        };
+        let search_norm = if rec.text_content.chars().nth(512).is_some() {
+            crate::search::fuzzy::normalize(&rec.text_content)
+        } else {
+            String::new()
+        };
         self.conn.execute(
             "INSERT OR REPLACE INTO clips
              (id, content_hash, kind, text_content, source_app, language,
               image_path, thumb_path, image_width, image_height, byte_size,
-              file_dir, files_list, pinned, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+              file_dir, files_list, pinned, is_json, search_norm, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 rec.id,
                 rec.content_hash,
@@ -437,6 +475,8 @@ impl Database {
                 rec.file_dir,
                 files_list,
                 if rec.pinned { 1 } else { 0 },
+                is_json,
+                search_norm,
                 rec.created_at,
                 rec.updated_at,
             ],
@@ -835,6 +875,29 @@ mod tests {
             assert!(search_ms < 100.0, "Release deep search took {search_ms:.2} ms");
         }
 
+        // Measure real Cyrillic deep search with apostrophe normalization on the same 1000-item DB
+        let cyr_blob = format!("{} ПОЛУМ’Я_МАРКЕР_999", "текст ".repeat(180));
+        let cyr_id = db.insert_text(&cyr_blob, "Notepad").unwrap();
+        let t_cyr = Instant::now();
+        let cyr_hits = db.search_deep_ids("полум'я_маркер_999").unwrap();
+        let cyr_ms = t_cyr.elapsed().as_secs_f64() * 1000.0;
+        println!("STRESS_1000_CYRILLIC_SEARCH_MS={cyr_ms:.2}");
+        assert!(cyr_hits.contains(&cyr_id));
+        let _ = db.delete_by_id(cyr_id);
+
+        // Measure real 4K (3840x2160) PNG -> DIB decode latency used on async screenshot paste
+        let tmp_4k = tempfile::tempdir().unwrap();
+        let mut img_4k = image::RgbaImage::new(3840, 2160);
+        for (x, y, px) in img_4k.enumerate_pixels_mut() {
+            *px = image::Rgba([(x & 0xFF) as u8, (y & 0xFF) as u8, 96, 255]);
+        }
+        let saved_4k = crate::storage::images::save_rgba_image(&img_4k, tmp_4k.path()).unwrap();
+        let t_4k = Instant::now();
+        let dib_4k = crate::storage::images::load_png_as_dib(&saved_4k.full_path).expect("4K DIB");
+        let decode_4k_ms = t_4k.elapsed().as_secs_f64() * 1000.0;
+        println!("STRESS_4K_PNG_DECODE_MS={decode_4k_ms:.2}");
+        assert!(dib_4k.len() > 3840 * 2160 * 4);
+
         // Virtualized viewport math check over 1000 items (top, middle, bottom)
         let mut offsets = Vec::with_capacity(summaries.len());
         let mut y = 8.0f32;
@@ -929,5 +992,69 @@ mod tests {
         assert!(!orphan.exists());
         assert!(full.exists());
         assert!(foreign.exists(), "Foreign PNG must never be deleted");
+    }
+
+    #[test]
+    fn migrates_v013_schema_backfills_cyrillic_and_restores_json_on_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v013.db");
+        let img_dir = dir.path().join("img");
+
+        // Build an authentic v0.1.3 schema WITHOUT `search_norm`
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content_hash TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    text_content TEXT NOT NULL DEFAULT '',
+                    source_app TEXT NOT NULL DEFAULT '',
+                    language TEXT,
+                    image_path TEXT,
+                    thumb_path TEXT,
+                    image_width INTEGER NOT NULL DEFAULT 0,
+                    image_height INTEGER NOT NULL DEFAULT 0,
+                    byte_size INTEGER NOT NULL DEFAULT 0,
+                    file_dir TEXT,
+                    files_list TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    is_json INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            let long_cyr = format!("{} ПОЛУМ’Я ВІД v013", "слово ".repeat(140));
+            conn.execute(
+                "INSERT INTO clips (content_hash, kind, text_content, source_app, byte_size, pinned, is_json, created_at, updated_at)
+                 VALUES ('h_cyr', 'text', ?1, 'Notepad', ?2, 1, 0, 100, 100)",
+                params![long_cyr, long_cyr.len() as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clips (content_hash, kind, text_content, source_app, language, byte_size, pinned, is_json, created_at, updated_at)
+                 VALUES ('h_json', 'code', '{\"ok\":true}', 'VS Code', 'JSON', 11, 0, 1, 200, 200)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Open with v0.1.4 Database::open -> migrates cleanly & preserves all items
+        let db = Database::open(&db_path, &img_dir).unwrap();
+        let summaries = db.list_summaries().unwrap();
+        assert_eq!(summaries.len(), 2);
+
+        // Batched lazy backfill finds legacy uppercase Cyrillic past char 512
+        let hits = db.search_deep_ids("полум'я від v013").unwrap();
+        assert_eq!(hits.len(), 1);
+
+        // Delete JSON item -> Undo via restore_record -> `is_json` MUST still be true!
+        let json_id = summaries.iter().find(|s| s.is_json).expect("json item").id;
+        let deleted = db.delete_by_id(json_id).unwrap().expect("deleted json");
+        db.restore_record(&deleted).unwrap();
+        let after = db.list_summaries().unwrap();
+        let restored = after.iter().find(|s| s.id == json_id).expect("restored json");
+        assert!(restored.is_json, "Undo must preserve is_json flag");
     }
 }

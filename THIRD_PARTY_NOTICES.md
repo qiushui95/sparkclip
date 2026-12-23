@@ -65,30 +65,55 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ---
 
 ## 4. Unicode-3.0 Rust Crates (`icu_*`, `unicode-ident`)
-- Crates: `icu_collections`, `icu_locale_core`, `icu_normalizer`, `icu_normalizer_data`, `icu_properties`, `icu_properties_data`, `icu_provider`, `litemap`, `potential_utf`, `tinystr`, `utf8_iter`, `utf16_iter`, `writeable`, `yoke`, `zerofrom`, `zerotrie`, `zerovec`, `unicode-ident`
+- Crates: `fixed_decimal`, `icu_collections`, `icu_decimal`, `icu_decimal_data`, `icu_locale_core`, `icu_normalizer`, `icu_normalizer_data`, `icu_properties`, `icu_properties_data`, `icu_provider`, `litemap`, `potential_utf`, `tinystr`, `writeable`, `yoke`, `zerofrom`, `zerotrie`, `zerovec`, `unicode-ident`
 - Copyright (c) 1991-2026 Unicode, Inc. All rights reserved.
-- License: **Unicode-3.0** (https://www.unicode.org/license.txt)
+- License: **UNICODE LICENSE V3** (https://www.unicode.org/license.txt)
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY DOWNLOADING,
+INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR SOFTWARE, YOU
+UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE TERMS AND
+CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT DOWNLOAD, INSTALL,
+COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
-the Unicode data files and any associated documentation (the "Data Files") or
-Unicode software and any associated documentation (the "Software") to deal in
-the Data Files or Software without restriction, including without limitation the
-rights to use, copy, modify, merge, publish, distribute, and/or sell copies of
-the Data Files or Software, and to permit persons to whom the Data Files or
-Software are furnished to do so, provided that either (a) this copyright and
-permission notice appear with all copies of the Data Files or Software, or (b)
-this copyright and permission notice appear in associated Documentation.
+data files and any associated documentation (the "Data Files") or software and
+any associated documentation (the "Software") to deal in the Data Files or
+Software without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, and/or sell copies of the Data Files
+or Software, and to permit persons to whom the Data Files or Software are
+furnished to do so, provided that either (a) this copyright and permission
+notice appear with all copies of the Data Files or Software, or (b) this
+copyright and permission notice appear in associated Documentation.
 
 THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
 MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD
 PARTY RIGHTS.
 
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE BE
+LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES, OR ANY
+DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall not be
+used in advertising or otherwise to promote the sale, use or other dealings in
+these Data Files or Software without prior written authorization of the
+copyright holder.
+
 ---
 
-## 5. Additional Permissive Crates
-Other statically linked Rust crates listed in `Cargo.lock` are licensed under permissive open-source licenses:
-- **MIT** / **Apache-2.0** (e.g. `rusqlite`, `windows`, `image`, `sha2`, `serde`, `serde_json`, `toml`, `resvg`, `usvg`, `parley`, `swash`, `skrifa`, `harfrust`)
-- **Zlib** (`foldhash`, `slotmap`, `zlib-rs`)
-- **BSD-2-Clause** (`arrayref`, `zerocopy`)
-- **ISC** (`libloading`) / **BSL-1.0** (`error-code`) / **Public Domain** (bundled SQLite)
+## 5. Additional MIT / Apache-2.0 / Zlib / BSD-2-Clause / Public Domain Crates
+Other statically linked Rust crates listed in `Cargo.lock` include:
+- **`rusqlite`** — MIT License, Copyright (c) 2014–2026 The rusqlite developers (with bundled SQLite in the Public Domain)
+- **`resvg` / `usvg`** — MPL-2.0 / MIT / Apache-2.0 (used under MIT/Apache-2.0), Copyright (c) The Resvg Authors
+- **`windows`**, **`image`**, **`sha2`**, **`serde`**, **`serde_json`**, **`toml`**, **`utf8_iter`**, **`utf16_iter`**, **`parley`**, **`swash`**, **`skrifa`**, **`harfrust`** — MIT / Apache-2.0
+- **`foldhash`**, **`slotmap`**, **`zlib-rs`** — Zlib License
+- **`arrayref`**, **`zerocopy`** — BSD-2-Clause / Apache-2.0 / MIT
+- **`libloading`** — ISC License; **`error-code`** — BSL-1.0

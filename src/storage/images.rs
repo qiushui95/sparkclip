@@ -119,7 +119,12 @@ pub fn rgba_to_dib(img: &RgbaImage) -> Vec<u8> {
             .rev()
             .zip(out[40..].chunks_exact_mut(row_bytes))
         {
-            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            for (src, dst) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[2]; // B
                 dst[1] = src[1]; // G
                 dst[2] = src[0]; // R
@@ -130,14 +135,17 @@ pub fn rgba_to_dib(img: &RgbaImage) -> Vec<u8> {
     out
 }
 
-pub fn save_rgba_image(img: &RgbaImage, images_dir: &Path) -> std::io::Result<SavedImage> {
-    fs::create_dir_all(images_dir)?;
-
+pub fn compute_image_hash(img: &RgbaImage) -> String {
     let mut hasher = Sha256::new();
     hasher.update(img.width().to_le_bytes());
     hasher.update(img.height().to_le_bytes());
     hasher.update(img.as_raw());
-    let hash_hex = format!("img_{:x}", hasher.finalize());
+    format!("img_{:x}", hasher.finalize())
+}
+
+pub fn save_rgba_image(img: &RgbaImage, images_dir: &Path) -> std::io::Result<SavedImage> {
+    fs::create_dir_all(images_dir)?;
+    let hash_hex = compute_image_hash(img);
 
     let full_path = images_dir.join(format!("{hash_hex}.png"));
     let thumb_path = images_dir.join(format!("{hash_hex}_thumb.png"));

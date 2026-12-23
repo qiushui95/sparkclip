@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
@@ -38,23 +38,39 @@ struct SelfWriteGuard {
     committed: bool,
 }
 
+pub fn current_clipboard_seq() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 impl SelfWriteGuard {
     fn begin() -> Self {
         SELF_WRITE_ACTIVE.store(true, Ordering::SeqCst);
         Self { committed: false }
     }
 
-    /// Must be called while we still hold the clipboard lock (before `CloseClipboard`),
-    /// so no external process can change the clipboard sequence number in between.
-    fn record_written_sequence(&mut self) -> u32 {
-        let seq = unsafe { GetClipboardSequenceNumber() };
-        LAST_SELF_SEQ.store(seq, Ordering::SeqCst);
-        HAS_SELF_SEQ.store(true, Ordering::SeqCst);
-        self.committed = true;
-        seq
+    /// Finalizes a completed clipboard write AFTER `CloseClipboard()` so any Windows
+    /// synthesized formats (e.g. `CF_TEXT` / `CF_OEMTEXT` added during `CloseClipboard`)
+    /// are reflected in the final sequence number, while verifying via `GetClipboardOwner()`
+    /// that no external process replaced our clipboard entry in between.
+    fn commit_after_close(mut self, owner: Option<HWND>, pre_close_seq: u32) -> Option<u32> {
+        let post_seq = unsafe { GetClipboardSequenceNumber() };
+        let still_ours = match owner {
+            Some(our_hwnd) => unsafe { GetClipboardOwner().ok() == Some(our_hwnd) },
+            None => post_seq.wrapping_sub(pre_close_seq) <= 3,
+        };
+        if still_ours {
+            LAST_SELF_SEQ.store(post_seq, Ordering::SeqCst);
+            HAS_SELF_SEQ.store(true, Ordering::SeqCst);
+            self.committed = true;
+            SELF_WRITE_ACTIVE.store(false, Ordering::SeqCst);
+            Some(post_seq)
+        } else {
+            SELF_WRITE_ACTIVE.store(false, Ordering::SeqCst);
+            None
+        }
     }
 
-    fn finish(self) {
+    fn cancel(self) {
         SELF_WRITE_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
@@ -223,11 +239,12 @@ unsafe fn read_hdrop() -> Option<Vec<String>> {
 }
 
 pub fn write_text(text: &str) -> Option<u32> {
-    if !open_clipboard_with_retry(service_hwnd()) {
+    let owner = service_hwnd();
+    if !open_clipboard_with_retry(owner) {
         return None;
     }
-    let mut guard = SelfWriteGuard::begin();
-    let seq = unsafe {
+    let guard = SelfWriteGuard::begin();
+    let pre_seq = unsafe {
         if EmptyClipboard().is_err() {
             None
         } else {
@@ -240,7 +257,7 @@ pub fn write_text(text: &str) -> Option<u32> {
                         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                         let _ = GlobalUnlock(hmem);
                         if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
-                            Some(guard.record_written_sequence())
+                            Some(GetClipboardSequenceNumber())
                         } else {
                             let _ = GlobalFree(Some(hmem));
                             None
@@ -257,16 +274,40 @@ pub fn write_text(text: &str) -> Option<u32> {
     unsafe {
         let _ = CloseClipboard();
     }
-    guard.finish();
-    seq
+    match pre_seq {
+        Some(seq) => guard.commit_after_close(owner, seq),
+        None => {
+            guard.cancel();
+            None
+        }
+    }
 }
 
 pub fn write_dib(dib: &[u8]) -> Option<u32> {
-    if !open_clipboard_with_retry(service_hwnd()) {
+    write_dib_inner(dib, None)
+}
+
+/// Writes a DIB image ONLY if the clipboard sequence number still matches `expected_seq`
+/// (prevents a slow async PNG decode from overwriting newer user copies).
+pub fn write_dib_if_seq_unchanged(dib: &[u8], expected_seq: u32) -> Option<u32> {
+    write_dib_inner(dib, Some(expected_seq))
+}
+
+fn write_dib_inner(dib: &[u8], expected_seq: Option<u32>) -> Option<u32> {
+    let owner = service_hwnd();
+    if !open_clipboard_with_retry(owner) {
         return None;
     }
-    let mut guard = SelfWriteGuard::begin();
-    let seq = unsafe {
+    if let Some(exp) = expected_seq
+        && unsafe { GetClipboardSequenceNumber() } != exp
+    {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        return None;
+    }
+    let guard = SelfWriteGuard::begin();
+    let pre_seq = unsafe {
         if EmptyClipboard().is_err() {
             None
         } else {
@@ -277,7 +318,7 @@ pub fn write_dib(dib: &[u8]) -> Option<u32> {
                         std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
                         let _ = GlobalUnlock(hmem);
                         if SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
-                            Some(guard.record_written_sequence())
+                            Some(GetClipboardSequenceNumber())
                         } else {
                             let _ = GlobalFree(Some(hmem));
                             None
@@ -294,19 +335,25 @@ pub fn write_dib(dib: &[u8]) -> Option<u32> {
     unsafe {
         let _ = CloseClipboard();
     }
-    guard.finish();
-    seq
+    match pre_seq {
+        Some(seq) => guard.commit_after_close(owner, seq),
+        None => {
+            guard.cancel();
+            None
+        }
+    }
 }
 
 pub fn write_files(paths: &[String]) -> Option<u32> {
     if paths.is_empty() {
         return None;
     }
-    if !open_clipboard_with_retry(service_hwnd()) {
+    let owner = service_hwnd();
+    if !open_clipboard_with_retry(owner) {
         return None;
     }
-    let mut guard = SelfWriteGuard::begin();
-    let seq = unsafe {
+    let guard = SelfWriteGuard::begin();
+    let pre_seq = unsafe {
         if EmptyClipboard().is_err() {
             None
         } else {
@@ -341,7 +388,7 @@ pub fn write_files(paths: &[String]) -> Option<u32> {
                         );
                         let _ = GlobalUnlock(hmem);
                         if SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
-                            Some(guard.record_written_sequence())
+                            Some(GetClipboardSequenceNumber())
                         } else {
                             let _ = GlobalFree(Some(hmem));
                             None
@@ -358,8 +405,13 @@ pub fn write_files(paths: &[String]) -> Option<u32> {
     unsafe {
         let _ = CloseClipboard();
     }
-    guard.finish();
-    seq
+    match pre_seq {
+        Some(seq) => guard.commit_after_close(owner, seq),
+        None => {
+            guard.cancel();
+            None
+        }
+    }
 }
 
 #[cfg(test)]

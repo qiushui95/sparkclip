@@ -142,6 +142,10 @@ export component AppWindow inherits Window {
     in property <string> selected-clip-kind: "";
     in property <bool> selected-clip-is-json: false;
     in property <bool> selected-clip-pinned: false;
+    in-out property <int> context-clip-id: -1;
+    in-out property <string> context-clip-kind: "";
+    in-out property <bool> context-clip-is-json: false;
+    in-out property <bool> context-clip-pinned: false;
     in property <[CategoryTabData]> picker-categories;
     in-out property <int> active-picker-category: 0;
     in property <[GlyphRowData]> picker-rows;
@@ -258,6 +262,7 @@ export component AppWindow inherits Window {
     callback save-image();
     callback open-item-url(int);
     callback transform-clip(int, string, bool); // (idx, kind, paste_directly)
+    callback context-action(int, string); // (clip_id, action)
     callback toggle-check-updates();
     callback check-updates-now();
     callback open-update-view();
@@ -423,7 +428,11 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if ev.text == Key.F10 {
-                if ev.modifiers.shift && !root.is-picker && root.clips.length > 0 {
+                if ev.modifiers.shift && !root.is-picker && root.clips-total-count > 0 {
+                    root.context-clip-id = -1;
+                    root.context-clip-kind = root.selected-clip-kind;
+                    root.context-clip-is-json = root.selected-clip-is-json;
+                    root.context-clip-pinned = root.selected-clip-pinned;
                     root.context-x = 180px;
                     root.context-y = 140px;
                     root.active-overlay = "context";
@@ -899,6 +908,10 @@ export component AppWindow inherits Window {
                                 delete-clicked => { root.delete-clip(clip.real-index); }
                                 context-requested(mx, my) => {
                                     root.select-index(clip.real-index);
+                                    root.context-clip-id = clip.id;
+                                    root.context-clip-kind = clip.kind;
+                                    root.context-clip-is-json = clip.is-json;
+                                    root.context-clip-pinned = clip.pinned;
                                     root.context-x = mx + 20px;
                                     root.context-y = clamp(120px + clip.real-index * 64px + root.list-scroll-y, 90px, 360px);
                                     root.active-overlay = "context";
@@ -1368,41 +1381,41 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if root.active-overlay == "context" && root.clips-total-count > 0 && root.selected-index >= 0 && root.selected-index < root.clips-total-count: ItemContextMenuOverlay {
+            if root.active-overlay == "context" && (root.context-clip-id > 0 || (root.clips-total-count > 0 && root.selected-index >= 0 && root.selected-index < root.clips-total-count)): ItemContextMenuOverlay {
                 anchor-x: root.context-x;
                 anchor-y: root.context-y;
-                is-image: root.selected-clip-kind == "image";
-                is-file: root.selected-clip-kind == "file";
-                is-url: root.selected-clip-kind == "url";
-                is-json: root.selected-clip-is-json;
-                is-pinned: root.selected-clip-pinned;
+                is-image: root.context-clip-kind == "image";
+                is-file: root.context-clip-kind == "file";
+                is-url: root.context-clip-kind == "url";
+                is-json: root.context-clip-is-json;
+                is-pinned: root.context-clip-pinned;
                 paste(plain) => {
                     root.active-overlay = "";
-                    root.paste-clip(root.selected-index, plain);
+                    root.context-action(root.context-clip-id, plain ? "paste-plain" : "paste");
                 }
                 preview => {
                     root.active-overlay = "";
-                    root.open-preview(root.selected-index);
+                    root.context-action(root.context-clip-id, "preview");
                 }
                 open-url => {
                     root.active-overlay = "";
-                    root.open-item-url(root.selected-index);
+                    root.context-action(root.context-clip-id, "open-url");
                 }
                 transform(k) => {
                     root.active-overlay = "";
-                    root.transform-clip(root.selected-index, k, true);
+                    root.context-action(root.context-clip-id, "transform:" + k);
                 }
                 copy => {
                     root.active-overlay = "";
-                    root.copy-selected();
+                    root.context-action(root.context-clip-id, "copy");
                 }
                 toggle-pin => {
                     root.active-overlay = "";
-                    root.toggle-pin-clip(root.selected-index);
+                    root.context-action(root.context-clip-id, "toggle-pin");
                 }
                 delete-item => {
                     root.active-overlay = "";
-                    root.delete-clip(root.selected-index);
+                    root.context-action(root.context-clip-id, "delete");
                 }
                 dismiss => {
                     root.active-overlay = "";
