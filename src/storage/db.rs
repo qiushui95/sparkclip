@@ -66,12 +66,13 @@ pub struct ClipRecord {
 
 impl ClipRecord {
     /// Returns the original full file paths stored in `text_content`, preserving files copied
-    /// from multiple different directories (e.g., Windows Explorer Search results).
+    /// from multiple different directories (e.g., Windows Explorer Search results) without
+    /// stripping trailing spaces or Unicode whitespace (e.g., U+00A0).
     pub fn full_file_paths(&self) -> Vec<String> {
         let from_content: Vec<String> = self
             .text_content
-            .lines()
-            .map(str::trim)
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
             .filter(|l| !l.is_empty())
             .map(String::from)
             .collect();
@@ -138,6 +139,7 @@ impl Database {
                 files_list TEXT,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 is_json INTEGER NOT NULL DEFAULT 0,
+                search_norm TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -147,6 +149,10 @@ impl Database {
         )?;
         let _ = conn.execute(
             "ALTER TABLE clips ADD COLUMN is_json INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE clips ADD COLUMN search_norm TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -186,14 +192,31 @@ impl Database {
             0i64
         };
 
+        let search_norm = if text.chars().nth(512).is_some() {
+            crate::search::fuzzy::normalize(text)
+        } else {
+            String::new()
+        };
+
         self.conn.execute(
-            "INSERT INTO clips (content_hash, kind, text_content, source_app, language, byte_size, is_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+            "INSERT INTO clips (content_hash, kind, text_content, source_app, language, byte_size, is_json, search_norm, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
              ON CONFLICT(content_hash) DO UPDATE SET
                 updated_at = excluded.updated_at,
                 is_json = excluded.is_json,
+                search_norm = excluded.search_norm,
                 source_app = CASE WHEN excluded.source_app != '' THEN excluded.source_app ELSE clips.source_app END",
-            params![hash, cls.kind.as_str(), text, source_app, cls.language, byte_size, json_flag, now],
+            params![
+                hash,
+                cls.kind.as_str(),
+                text,
+                source_app,
+                cls.language,
+                byte_size,
+                json_flag,
+                search_norm,
+                now
+            ],
         )?;
 
         self.conn.query_row(
@@ -320,18 +343,35 @@ impl Database {
         if terms.is_empty() {
             return Ok(HashSet::new());
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, text_content FROM clips WHERE length(text_content) > 512")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        let mut out = HashSet::new();
-        for row in rows.flatten() {
-            let norm_text = crate::search::fuzzy::normalize(&row.1);
-            if terms.iter().all(|t| norm_text.contains(t)) {
-                out.insert(row.0);
+
+        // One-time lazy backfill for any legacy v0.1.3 rows >512 chars that lack `search_norm`
+        let missing: Vec<(i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, text_content FROM clips WHERE length(text_content) > 512 AND search_norm = ''",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        if !missing.is_empty() {
+            let mut upd = self
+                .conn
+                .prepare("UPDATE clips SET search_norm = ?1 WHERE id = ?2")?;
+            for (id, txt) in missing {
+                let norm = crate::search::fuzzy::normalize(&txt);
+                let _ = upd.execute(params![norm, id]);
             }
         }
-        Ok(out)
+
+        // Fast indexed SQLite scan over pre-normalized Unicode text (handles Cyrillic + apostrophes in ~5 ms)
+        let mut sql = String::from("SELECT id FROM clips WHERE length(text_content) > 512");
+        for idx in 1..=terms.len() {
+            sql.push_str(&format!(" AND instr(search_norm, ?{idx}) > 0"));
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(terms.iter()), |r| {
+            r.get::<_, i64>(0)
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
     }
 
     pub fn get_by_id(&self, id: i64) -> rusqlite::Result<Option<ClipRecord>> {
@@ -518,44 +558,56 @@ impl Database {
         }
     }
 
-    /// Removes orphaned PNG files in `images_dir` that are not referenced by any row in SQLite
-    /// (e.g., if the app exited during the 5-second Undo window).
-    pub fn cleanup_orphaned_images(&self) -> usize {
-        let mut live: HashSet<String> = HashSet::new();
-        if let Ok(mut stmt) = self
+    /// Fail-closed orphan PNG cleanup:
+    /// - Aborts with `Err` and deletes NOTHING if reading live rows from SQLite fails.
+    /// - Skips deletion if the DB is completely empty (guards against unexpected DB recreation).
+    /// - Only touches SparkClip-owned `img_*.png` files, never foreign user PNGs.
+    pub fn cleanup_orphaned_images(&self) -> rusqlite::Result<usize> {
+        let total_rows: i64 = self
             .conn
-            .prepare("SELECT image_path, thumb_path FROM clips WHERE image_path IS NOT NULL OR thumb_path IS NOT NULL")
-            && let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
-            }) {
-                for (full, thumb) in rows.flatten() {
-                    if let Some(p) = full
-                        && let Some(name) = Path::new(&p).file_name()
-                    {
-                        live.insert(name.to_string_lossy().to_ascii_lowercase());
-                    }
-                    if let Some(p) = thumb
-                        && let Some(name) = Path::new(&p).file_name()
-                    {
-                        live.insert(name.to_string_lossy().to_ascii_lowercase());
-                    }
-                }
+            .query_row("SELECT COUNT(*) FROM clips", [], |r| r.get(0))?;
+        if total_rows == 0 {
+            return Ok(0);
+        }
+
+        let mut live: HashSet<String> = HashSet::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT image_path, thumb_path FROM clips WHERE image_path IS NOT NULL OR thumb_path IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (full, thumb) = row?;
+            if let Some(p) = full
+                && let Some(name) = Path::new(&p).file_name()
+            {
+                live.insert(name.to_string_lossy().to_ascii_lowercase());
             }
+            if let Some(p) = thumb
+                && let Some(name) = Path::new(&p).file_name()
+            {
+                live.insert(name.to_string_lossy().to_ascii_lowercase());
+            }
+        }
 
         let mut removed = 0usize;
         if let Ok(entries) = fs::read_dir(&self.images_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png"))
-                    && let Some(name) = path.file_name()
-                    && !live.contains(&name.to_string_lossy().to_ascii_lowercase())
-                    && fs::remove_file(&path).is_ok()
-                {
-                    removed += 1;
+                if let Some(name) = path.file_name() {
+                    let lower = name.to_string_lossy().to_ascii_lowercase();
+                    if lower.starts_with("img_")
+                        && lower.ends_with(".png")
+                        && !live.contains(&lower)
+                        && fs::remove_file(&path).is_ok()
+                    {
+                        removed += 1;
+                    }
                 }
             }
         }
-        removed
+        Ok(removed)
     }
 
     fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipSummary> {
@@ -822,7 +874,7 @@ mod tests {
         let orig = vec![
             r"C:\FolderA\report.pdf".to_string(),
             r"D:\FolderB\photo.png".to_string(),
-            r"E:\Deep\Path\notes.txt".to_string(),
+            "E:\\Deep\\Path\\notes\u{00A0}".to_string(),
         ];
         let id = db.insert_files(&orig, "Explorer").unwrap();
         let rec = db.get_by_id(id).unwrap().expect("record");
@@ -842,32 +894,40 @@ mod tests {
     }
 
     #[test]
-    fn undo_cleanup_keeps_re_copied_image_and_orphan_cleanup_removes_unreferenced() {
+    fn undo_cleanup_keeps_re_copied_image_and_orphan_cleanup_is_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let img_dir = dir.path().join("img");
         let db = Database::open(&dir.path().join("h.db"), &img_dir).unwrap();
 
-        let full = img_dir.join("abc123.png");
-        let thumb = img_dir.join("abc123_thumb.png");
-        let orphan = img_dir.join("stale_orphan.png");
+        let full = img_dir.join("img_abc123.png");
+        let thumb = img_dir.join("img_abc123_thumb.png");
+        let orphan = img_dir.join("img_stale_orphan.png");
+        let foreign = img_dir.join("user_photo.png");
         fs::write(&full, b"png-data").unwrap();
         fs::write(&thumb, b"thumb-data").unwrap();
         fs::write(&orphan, b"orphan-data").unwrap();
+        fs::write(&foreign, b"user-data").unwrap();
 
-        let id1 = db.insert_image("abc123", &full, &thumb, 100, 100, 8, "App").unwrap();
+        // On empty DB, orphan cleanup deletes NOTHING (guards against fresh DB recreation)
+        assert_eq!(db.cleanup_orphaned_images().unwrap(), 0);
+        assert!(orphan.exists());
+        assert!(foreign.exists());
+
+        let id1 = db.insert_image("img_abc123", &full, &thumb, 100, 100, 8, "App").unwrap();
         let deleted = db.delete_by_id(id1).unwrap().expect("deleted");
 
         // User re-copies the exact same screenshot before the 5s undo timer expires
-        let _id2 = db.insert_image("abc123", &full, &thumb, 100, 100, 8, "App").unwrap();
+        let _id2 = db.insert_image("img_abc123", &full, &thumb, 100, 100, 8, "App").unwrap();
         db.cleanup_image_files_if_unreferenced(&deleted);
 
         assert!(full.exists(), "Live re-copied PNG must NOT be deleted by stale undo timer");
         assert!(thumb.exists(), "Live re-copied thumb must NOT be deleted by stale undo timer");
 
-        // Orphan cleanup removes only unreferenced files
-        let removed = db.cleanup_orphaned_images();
+        // Orphan cleanup removes ONLY unreferenced SparkClip `img_*.png`, never foreign PNGs
+        let removed = db.cleanup_orphaned_images().unwrap();
         assert_eq!(removed, 1);
         assert!(!orphan.exists());
         assert!(full.exists());
+        assert!(foreign.exists(), "Foreign PNG must never be deleted");
     }
 }

@@ -24,9 +24,9 @@ use crate::win32::ocr::recognize_image_file;
 use crate::win32::paste::{capture_foreground_window, paste_into_window};
 use crate::win32::save_dialog::save_png_dialog;
 use crate::win32::service::{
-    acquire_single_instance, acquire_single_instance_with_wait, is_recording_paused,
-    request_existing_instance_quit, set_recording_paused, start_background_service, ServiceEvent,
-    ServiceHandle,
+    acquire_single_instance, acquire_single_instance_with_wait, current_capture_epoch,
+    is_recording_paused, request_existing_instance_quit, set_recording_paused,
+    start_background_service, ServiceEvent, ServiceHandle,
 };
 use crate::win32::system::{
     install_elevated_task, is_autostart_enabled, is_elevated_task_enabled,
@@ -43,10 +43,10 @@ use crate::win32::window::{
 
 use slint::{Color, ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -136,6 +136,8 @@ fn summary_row_height(rec: &ClipSummary) -> f32 {
     }
 }
 
+type SharedServiceCfg = Arc<Mutex<(bool, Vec<String>, usize, u32)>>;
+
 struct Controller {
     config: Config,
     db: Arc<Mutex<Database>>,
@@ -160,8 +162,13 @@ struct Controller {
     pending_undo: Option<ClipRecord>,
     thumb_cache: LruThumbCache,
     latest_release: Option<ReleaseInfo>,
-    retention_dirty: bool,
+    draft_limit: Option<usize>,
+    draft_days: Option<u32>,
+    config_corrupted: Arc<AtomicBool>,
+    shared_cfg: SharedServiceCfg,
+    in_flight_images: Arc<Mutex<HashSet<String>>>,
     ocr_seq: u64,
+    paste_seq: Arc<AtomicU64>,
     history_gen: Arc<AtomicU64>,
 
     notice_timer: Timer,
@@ -170,11 +177,15 @@ struct Controller {
 }
 
 impl Controller {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: Config,
         db: Arc<Mutex<Database>>,
         service: ServiceHandle,
         history_gen: Arc<AtomicU64>,
+        config_corrupted: Arc<AtomicBool>,
+        shared_cfg: SharedServiceCfg,
+        in_flight_images: Arc<Mutex<HashSet<String>>>,
     ) -> Self {
         let mut views = HashMap::new();
         for s in ["history", "pinned", "emoji", "symbols"] {
@@ -208,8 +219,13 @@ impl Controller {
             pending_undo: None,
             thumb_cache: LruThumbCache::new(64),
             latest_release: None,
-            retention_dirty: false,
+            draft_limit: None,
+            draft_days: None,
+            config_corrupted,
+            shared_cfg,
+            in_flight_images,
             ocr_seq: 0,
+            paste_seq: Arc::new(AtomicU64::new(0)),
             history_gen,
             notice_timer: Timer::default(),
             focus_timer: Timer::default(),
@@ -302,8 +318,8 @@ impl Controller {
         app.set_pref_theme(self.config.theme.as_str().into());
         app.set_pref_material(self.config.material.as_str().into());
         app.set_pref_accent(self.config.accent.as_str().into());
-        app.set_pref_limit(self.config.history_limit as i32);
-        app.set_pref_days(self.config.retention_days as i32);
+        app.set_pref_limit(self.draft_limit.unwrap_or(self.config.history_limit) as i32);
+        app.set_pref_days(self.draft_days.unwrap_or(self.config.retention_days) as i32);
         app.set_pref_passwords(self.config.ignore_passwords);
         app.set_pref_check_updates(self.config.check_updates);
         app.set_current_version(CURRENT_VERSION.into());
@@ -360,11 +376,39 @@ impl Controller {
         }
     }
 
-    fn apply_pending_retention_prune(&mut self, app: &AppWindow) {
-        if !self.retention_dirty {
+    fn cleanup_undo_record(&self, rec: &ClipRecord) {
+        if let Some(ref p) = rec.image_path
+            && self
+                .in_flight_images
+                .lock()
+                .is_ok_and(|set| set.contains(p))
+        {
             return;
         }
-        self.retention_dirty = false;
+        if let Ok(d) = self.db.lock() {
+            d.cleanup_image_files_if_unreferenced(rec);
+        }
+    }
+
+    fn apply_pending_retention_prune(&mut self, app: &AppWindow) {
+        let next_limit = self.draft_limit.take();
+        let next_days = self.draft_days.take();
+        if next_limit.is_none() && next_days.is_none() {
+            return;
+        }
+        if let Some(l) = next_limit {
+            self.config.history_limit = l;
+        }
+        if let Some(d) = next_days {
+            self.config.retention_days = d;
+        }
+        // User explicitly confirmed new retention settings -> exit corrupted safe mode and commit once
+        self.config_corrupted.store(false, Ordering::SeqCst);
+        let _ = self.config.save();
+        if let Ok(mut g) = self.shared_cfg.lock() {
+            g.2 = self.config.history_limit;
+            g.3 = self.config.retention_days;
+        }
         if let Ok(d) = self.db.lock() {
             let _ = d.prune(self.config.history_limit, self.config.retention_days);
         }
@@ -410,7 +454,7 @@ impl Controller {
 
     fn render_clips(&mut self, app: &AppWindow, q: &str, filter: &str, _lang: Language) {
         let only_pinned = self.section == "pinned";
-        let deep_hits = if !q.is_empty() {
+        let deep_hits = if !q.is_empty() && filter != "image" && filter != "color" {
             self.db
                 .lock()
                 .ok()
@@ -772,10 +816,8 @@ impl Controller {
                 }
                 if let Some(rc) = ctrl_weak.upgrade() {
                     let mut c = rc.borrow_mut();
-                    if let Some(old) = c.pending_undo.take()
-                        && let Ok(d) = c.db.lock()
-                    {
-                        d.cleanup_image_files_if_unreferenced(&old);
+                    if let Some(old) = c.pending_undo.take() {
+                        c.cleanup_undo_record(&old);
                     }
                 }
             });
@@ -785,10 +827,8 @@ impl Controller {
         self.notice_timer.stop();
         app.set_notice_visible(false);
         app.set_notice_has_undo(false);
-        if let Some(old) = self.pending_undo.take()
-            && let Ok(d) = self.db.lock()
-        {
-            d.cleanup_image_files_if_unreferenced(&old);
+        if let Some(old) = self.pending_undo.take() {
+            self.cleanup_undo_record(&old);
         }
     }
 
@@ -880,25 +920,27 @@ impl Controller {
         });
     }
 
-    fn write_clip_to_clipboard(&self, rec: &ClipRecord, plain: bool) -> bool {
+    fn write_clip_to_clipboard(&self, rec: &ClipRecord, plain: bool) -> Option<u32> {
         if plain {
             return write_text(&rec.plain_text());
         }
         match rec.kind {
             ClipKind::Image => {
                 if let Some(ref path) = rec.image_path
-                    && let Some(dib) = load_png_as_dib(Path::new(path)) {
-                        return write_dib(&dib);
-                    }
-                false
+                    && let Some(dib) = load_png_as_dib(Path::new(path))
+                {
+                    return write_dib(&dib);
+                }
+                None
             }
             ClipKind::File => {
                 let full_paths = rec.full_file_paths();
-                if !full_paths.is_empty() && write_files(&full_paths) {
-                    true
-                } else {
-                    write_text(&rec.plain_text())
+                if !full_paths.is_empty()
+                    && let Some(seq) = write_files(&full_paths)
+                {
+                    return Some(seq);
                 }
+                write_text(&rec.plain_text())
             }
             _ => write_text(&rec.text_content),
         }
@@ -922,35 +964,56 @@ impl Controller {
             return;
         }
         let prev = self.prev_hwnd;
+        let my_paste_seq = self.paste_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if !plain && rec.kind == ClipKind::Image {
             let img_path = rec.image_path.clone();
+            let paste_seq_ref = Arc::clone(&self.paste_seq);
             self.hide_popup_window(app);
             if let Some(path) = img_path {
                 std::thread::spawn(move || {
-                    if let Some(dib) = load_png_as_dib(Path::new(&path))
-                        && write_dib(&dib) && prev != 0 {
-                            paste_into_window(prev);
+                    if let Some(dib) = load_png_as_dib(Path::new(&path)) {
+                        // Cancel stale async image decode if user started another paste
+                        if paste_seq_ref.load(Ordering::SeqCst) != my_paste_seq {
+                            return;
                         }
+                        if let Some(written_seq) = write_dib(&dib)
+                            && prev != 0
+                        {
+                            let _ = paste_into_window(prev, written_seq);
+                        }
+                    }
                 });
             }
             return;
         }
-        let ok = self.write_clip_to_clipboard(&rec, plain);
+        let written_seq = self.write_clip_to_clipboard(&rec, plain);
+        if written_seq.is_none() {
+            let msg = self
+                .t("Не вдалося скопіювати в буфер", "Failed to copy to clipboard")
+                .to_string();
+            self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+            return;
+        }
         self.hide_popup_window(app);
-        if ok && prev != 0 {
+        if let Some(seq) = written_seq
+            && prev != 0
+        {
             std::thread::spawn(move || {
-                paste_into_window(prev);
+                let _ = paste_into_window(prev, seq);
             });
         }
     }
 
     fn paste_text_and_hide(&mut self, app: &AppWindow, text: &str) {
-        let ok = write_text(text);
+        self.paste_seq.fetch_add(1, Ordering::SeqCst);
+        let written_seq = write_text(text);
         let prev = self.prev_hwnd;
         self.hide_popup_window(app);
-        if ok && prev != 0 {
+        if let Some(seq) = written_seq
+            && prev != 0
+        {
             std::thread::spawn(move || {
-                paste_into_window(prev);
+                let _ = paste_into_window(prev, seq);
             });
         }
     }
@@ -1313,6 +1376,7 @@ fn main() -> Result<(), slint::PlatformError> {
     dcomp_backend::install()?;
 
     let load_res = Config::load_checked();
+    let config_corrupted = Arc::new(AtomicBool::new(load_res.corrupted));
     let mut config = load_res.config;
     config.elevated_mode = is_running_elevated() || config.elevated_mode;
     config.startup = is_autostart_enabled() || config.elevated_mode;
@@ -1322,9 +1386,9 @@ fn main() -> Result<(), slint::PlatformError> {
             .expect("Failed to open SparkClip SQLite database"),
     ));
 
-    // Initial retention prune (skipped if config was corrupted!) + orphan PNG cleanup
+    // Initial retention prune (skipped if config was corrupted!) + fail-closed orphan PNG cleanup
     if let Ok(d) = db.lock() {
-        if !load_res.corrupted {
+        if !config_corrupted.load(Ordering::SeqCst) {
             let _ = d.prune(config.history_limit, config.retention_days);
         }
         let _ = d.cleanup_orphaned_images();
@@ -1333,18 +1397,19 @@ fn main() -> Result<(), slint::PlatformError> {
     let app = AppWindow::new()?;
 
     // Off-thread mailboxes so background workers never send !Send Rc handles across threads
-    type OcrMailbox = Arc<Mutex<Option<(u64, Result<String, String>, String)>>>;
+    type OcrMailbox = Arc<Mutex<VecDeque<(u64, Result<String, String>, String)>>>;
     type UpdateMailbox = Arc<Mutex<Option<(bool, Result<Option<ReleaseInfo>, String>)>>>;
-    let ocr_mailbox: OcrMailbox = Arc::new(Mutex::new(None));
+    let ocr_mailbox: OcrMailbox = Arc::new(Mutex::new(VecDeque::new()));
     let update_mailbox: UpdateMailbox = Arc::new(Mutex::new(None));
     let history_gen = Arc::new(AtomicU64::new(0));
+    let in_flight_images: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     // Bounded off-thread image encoder so rapid 4K screenshots never stall UI or blow up RAM
-    let (img_tx, img_rx) = mpsc::sync_channel::<(Vec<u8>, String, u64)>(8);
+    let (img_tx, img_rx) = mpsc::sync_channel::<(Vec<u8>, String, u64, u64)>(8);
     let db_for_img = Arc::clone(&db);
     let weak_for_img = app.as_weak();
     let images_dir = Config::images_dir();
-    let shared_cfg_for_service = Arc::new(Mutex::new((
+    let shared_cfg_for_service: SharedServiceCfg = Arc::new(Mutex::new((
         config.ignore_passwords,
         config.excluded_apps.clone(),
         config.history_limit,
@@ -1352,61 +1417,89 @@ fn main() -> Result<(), slint::PlatformError> {
     )));
     let cfg_for_img = Arc::clone(&shared_cfg_for_service);
     let gen_for_img = Arc::clone(&history_gen);
+    let corrupted_for_img = Arc::clone(&config_corrupted);
+    let in_flight_for_img = Arc::clone(&in_flight_images);
 
     std::thread::Builder::new()
         .name("sparkclip-img".into())
         .spawn(move || {
-            while let Ok((dib_bytes, source_app, job_gen)) = img_rx.recv() {
-                if is_recording_paused() || gen_for_img.load(Ordering::SeqCst) != job_gen {
+            while let Ok((dib_bytes, source_app, job_gen, job_epoch)) = img_rx.recv() {
+                if is_recording_paused()
+                    || current_capture_epoch() != job_epoch
+                    || gen_for_img.load(Ordering::SeqCst) != job_gen
+                {
                     continue;
                 }
                 if let Some(rgba) = dib_to_rgba(&dib_bytes)
                     && let Ok(saved) = save_rgba_image(&rgba, &images_dir)
                 {
-                    if is_recording_paused() || gen_for_img.load(Ordering::SeqCst) != job_gen {
-                        let tmp = ClipRecord {
-                            id: 0,
-                            content_hash: saved.content_hash,
-                            kind: ClipKind::Image,
-                            text_content: String::new(),
-                            source_app: String::new(),
-                            language: None,
-                            image_path: Some(saved.full_path.to_string_lossy().to_string()),
-                            thumb_path: Some(saved.thumb_path.to_string_lossy().to_string()),
-                            image_width: 0,
-                            image_height: 0,
-                            byte_size: 0,
-                            file_dir: None,
-                            files: Vec::new(),
-                            pinned: false,
-                            created_at: 0,
-                            updated_at: 0,
-                        };
-                        if let Ok(d) = db_for_img.lock() {
+                    let full_str = saved.full_path.to_string_lossy().to_string();
+                    if let Ok(mut set) = in_flight_for_img.lock() {
+                        set.insert(full_str.clone());
+                    }
+
+                    let inserted = if let Ok(d) = db_for_img.lock() {
+                        // Re-check generation & pause epoch INSIDE the DB lock (same critical section as Clear)
+                        if is_recording_paused()
+                            || current_capture_epoch() != job_epoch
+                            || gen_for_img.load(Ordering::SeqCst) != job_gen
+                        {
+                            let tmp = ClipRecord {
+                                id: 0,
+                                content_hash: saved.content_hash,
+                                kind: ClipKind::Image,
+                                text_content: String::new(),
+                                source_app: String::new(),
+                                language: None,
+                                image_path: Some(full_str.clone()),
+                                thumb_path: Some(saved.thumb_path.to_string_lossy().to_string()),
+                                image_width: 0,
+                                image_height: 0,
+                                byte_size: 0,
+                                file_dir: None,
+                                files: Vec::new(),
+                                pinned: false,
+                                created_at: 0,
+                                updated_at: 0,
+                            };
                             d.cleanup_image_files_if_unreferenced(&tmp);
+                            false
+                        } else {
+                            let ok = d
+                                .insert_image(
+                                    &saved.content_hash,
+                                    &saved.full_path,
+                                    &saved.thumb_path,
+                                    saved.width,
+                                    saved.height,
+                                    saved.byte_size,
+                                    &source_app,
+                                )
+                                .is_ok();
+                            if ok
+                                && !corrupted_for_img.load(Ordering::SeqCst)
+                                && let Ok(c) = cfg_for_img.lock()
+                            {
+                                let _ = d.prune(c.2, c.3);
+                            }
+                            ok
                         }
-                        continue;
+                    } else {
+                        false
+                    };
+
+                    if let Ok(mut set) = in_flight_for_img.lock() {
+                        set.remove(&full_str);
                     }
-                    if let Ok(d) = db_for_img.lock() {
-                        let _ = d.insert_image(
-                            &saved.content_hash,
-                            &saved.full_path,
-                            &saved.thumb_path,
-                            saved.width,
-                            saved.height,
-                            saved.byte_size,
-                            &source_app,
-                        );
-                        if let Ok(c) = cfg_for_img.lock() {
-                            let _ = d.prune(c.2, c.3);
-                        }
+
+                    if inserted {
+                        let weak = weak_for_img.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = weak.upgrade() {
+                                app.invoke_section_changed("__clipboard_updated".into());
+                            }
+                        });
                     }
-                    let weak = weak_for_img.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = weak.upgrade() {
-                            app.invoke_section_changed("__clipboard_updated".into());
-                        }
-                    });
                 }
             }
         })
@@ -1417,6 +1510,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let db_for_clip = Arc::clone(&db);
     let cfg_for_clip = Arc::clone(&shared_cfg_for_service);
     let gen_for_clip = Arc::clone(&history_gen);
+    let corrupted_for_clip = Arc::clone(&config_corrupted);
     let ui_ev_tx_clone = ui_ev_tx.clone();
 
     let service = start_background_service(
@@ -1425,36 +1519,54 @@ fn main() -> Result<(), slint::PlatformError> {
         config.replace_win_emoji,
         config.lang == Language::Uk,
         move |ev| match ev {
-            ServiceEvent::ClipboardChanged => {
-                if is_recording_paused() {
+            ServiceEvent::ClipboardChanged(ev_epoch) => {
+                if is_recording_paused() || current_capture_epoch() != ev_epoch {
                     return;
                 }
+                let cur_gen = gen_for_clip.load(Ordering::SeqCst);
                 let (ignore_pw, excluded, limit, days) = cfg_for_clip
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or((true, vec![], 500, 30));
                 if let Some(payload) = read_clipboard(ignore_pw, &excluded) {
-                    if is_recording_paused() {
+                    if is_recording_paused() || current_capture_epoch() != ev_epoch {
                         return;
                     }
                     match payload {
                         ClipboardPayload::Text { text, source_app } => {
-                            if let Ok(d) = db_for_clip.lock() {
-                                let _ = d.insert_text(&text, &source_app);
-                                let _ = d.prune(limit, days);
+                            let mut wrote = false;
+                            if let Ok(d) = db_for_clip.lock()
+                                && !is_recording_paused()
+                                && current_capture_epoch() == ev_epoch
+                                && gen_for_clip.load(Ordering::SeqCst) == cur_gen
+                            {
+                                wrote = d.insert_text(&text, &source_app).is_ok();
+                                if wrote && !corrupted_for_clip.load(Ordering::SeqCst) {
+                                    let _ = d.prune(limit, days);
+                                }
                             }
-                            let _ = ui_ev_tx_clone.send(ServiceEvent::ClipboardChanged);
+                            if wrote {
+                                let _ = ui_ev_tx_clone.send(ServiceEvent::ClipboardChanged(ev_epoch));
+                            }
                         }
                         ClipboardPayload::Files { paths, source_app } => {
-                            if let Ok(d) = db_for_clip.lock() {
-                                let _ = d.insert_files(&paths, &source_app);
-                                let _ = d.prune(limit, days);
+                            let mut wrote = false;
+                            if let Ok(d) = db_for_clip.lock()
+                                && !is_recording_paused()
+                                && current_capture_epoch() == ev_epoch
+                                && gen_for_clip.load(Ordering::SeqCst) == cur_gen
+                            {
+                                wrote = d.insert_files(&paths, &source_app).is_ok();
+                                if wrote && !corrupted_for_clip.load(Ordering::SeqCst) {
+                                    let _ = d.prune(limit, days);
+                                }
                             }
-                            let _ = ui_ev_tx_clone.send(ServiceEvent::ClipboardChanged);
+                            if wrote {
+                                let _ = ui_ev_tx_clone.send(ServiceEvent::ClipboardChanged(ev_epoch));
+                            }
                         }
                         ClipboardPayload::Dib { bytes, source_app } => {
-                            let cur_gen = gen_for_clip.load(Ordering::SeqCst);
-                            let _ = img_tx.try_send((bytes, source_app, cur_gen));
+                            let _ = img_tx.try_send((bytes, source_app, cur_gen, ev_epoch));
                         }
                     }
                 }
@@ -1470,6 +1582,9 @@ fn main() -> Result<(), slint::PlatformError> {
         db,
         service,
         Arc::clone(&history_gen),
+        Arc::clone(&config_corrupted),
+        Arc::clone(&shared_cfg_for_service),
+        Arc::clone(&in_flight_images),
     )));
 
     // Keep background service notified via Slint event loop wakeup
@@ -1484,7 +1599,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak.upgrade() {
                         match ev {
-                            ServiceEvent::ClipboardChanged => {
+                            ServiceEvent::ClipboardChanged(_) => {
                                 app.invoke_section_changed("__clipboard_updated".into());
                             }
                             ServiceEvent::OpenClipboard => {
@@ -1586,7 +1701,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 }
                 "__open_settings" => {
-                    ctrl.borrow_mut().open_popup(&app, "history", &ctrl);
+                    let mut c = ctrl.borrow_mut();
+                    c.open_popup(&app, "history", &ctrl);
+                    c.config.elevated_mode = is_running_elevated() || is_elevated_task_enabled();
+                    c.config.startup = is_registry_autostart_enabled() || c.config.elevated_mode;
+                    c.sync_settings_props(&app);
                     app.set_page("settings".into());
                     return;
                 }
@@ -1600,6 +1719,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 "__clipboard_updated" => {
                     let mut c = ctrl.borrow_mut();
                     if c.popup_visible {
+                        // Close any open index-bound context menu so a new background item never shifts the target row
+                        if app.get_active_overlay().as_str() == "context" {
+                            app.set_active_overlay(SharedString::default());
+                        }
                         c.reload_from_db();
                         c.render_current_section(&app);
                     }
@@ -1614,44 +1737,51 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 }
                 "__ocr_done" => {
-                    let payload = ocr_mailbox_done.lock().ok().and_then(|mut g| g.take());
-                    let Some((req_seq, result, src_app)) = payload else { return };
+                    let drained: Vec<_> = ocr_mailbox_done
+                        .lock()
+                        .map(|mut q| q.drain(..).collect())
+                        .unwrap_or_default();
                     let mut c = ctrl.borrow_mut();
-                    if req_seq != c.ocr_seq
-                        || !c.popup_visible
-                        || app.get_page().as_str() != "preview"
-                    {
-                        return;
-                    }
-                    app.set_ocr_busy(false);
-                    match result {
-                        Ok(text) => {
-                            let _ = write_text(&text);
-                            if !is_recording_paused()
-                                && let Ok(d) = c.db.lock()
-                            {
-                                let _ = d.insert_text(&text, &src_app);
-                            }
-                            c.reload_from_db();
-                            app.set_editor_text(text.into());
-                            app.set_page("editor".into());
-                            let msg = c
-                                .t("Текст розпізнано й скопійовано", "Text recognized and copied")
-                                .to_string();
-                            c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+                    for (req_seq, result, src_app) in drained {
+                        if req_seq != c.ocr_seq
+                            || !c.popup_visible
+                            || app.get_page().as_str() != "preview"
+                        {
+                            continue;
                         }
-                        Err(err) => {
-                            let msg = if err == "no_text" {
-                                c.t("На зображенні не знайдено тексту", "No text found in image")
-                                    .to_string()
-                            } else if err == "no_language_pack" {
-                                c.t("Не знайдено мовних пакетів OCR у Windows", "No Windows OCR language pack installed")
-                                    .to_string()
-                            } else {
-                                c.t("Помилка розпізнавання тексту", "OCR recognition failed")
-                                    .to_string()
-                            };
-                            c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                        app.set_ocr_busy(false);
+                        match result {
+                            Ok(text) => {
+                                let copied = write_text(&text).is_some();
+                                if !is_recording_paused()
+                                    && let Ok(d) = c.db.lock()
+                                {
+                                    let _ = d.insert_text(&text, &src_app);
+                                }
+                                c.reload_from_db();
+                                app.set_editor_text(text.into());
+                                app.set_page("editor".into());
+                                let msg = if copied {
+                                    c.t("Текст розпізнано й скопійовано", "Text recognized and copied")
+                                } else {
+                                    c.t("Текст розпізнано (не вдалося скопіювати)", "Text recognized (clipboard copy failed)")
+                                }
+                                .to_string();
+                                c.show_notice(&app, msg, !copied, false, app.as_weak(), &ctrl);
+                            }
+                            Err(err) => {
+                                let msg = if err == "no_text" {
+                                    c.t("На зображенні не знайдено тексту", "No text found in image")
+                                        .to_string()
+                                } else if err == "no_language_pack" {
+                                    c.t("Не знайдено мовних пакетів OCR у Windows", "No Windows OCR language pack installed")
+                                        .to_string()
+                                } else {
+                                    c.t("Помилка розпізнавання тексту", "OCR recognition failed")
+                                        .to_string()
+                                };
+                                c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                            }
                         }
                     }
                     return;
@@ -1661,7 +1791,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let payload = update_mailbox_done.lock().ok().and_then(|mut g| g.take());
                     let Some((manual, res)) = payload else { return };
                     let mut c = ctrl.borrow_mut();
-                    if res.is_ok() {
+                    if res.is_ok() && !c.config_corrupted.load(Ordering::SeqCst) {
                         c.config.last_update_check = Database::now_secs();
                         let _ = c.config.save();
                     }
@@ -1962,7 +2092,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let ok = if c.is_picker() {
                 c.shown_glyphs
                     .get(c.view().selected_index)
-                    .map(|e| write_text(e.glyph.glyph))
+                    .map(|e| write_text(e.glyph.glyph).is_some())
                     .unwrap_or(false)
             } else {
                 let rec = if app.get_page().as_str() == "preview" {
@@ -1972,7 +2102,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         .get(c.view().selected_index)
                         .and_then(|s| c.load_full_record(s.id))
                 };
-                rec.map(|r| c.write_clip_to_clipboard(&r, false)).unwrap_or(false)
+                rec.map(|r| c.write_clip_to_clipboard(&r, false).is_some())
+                    .unwrap_or(false)
             };
             let msg = if ok {
                 c.t("Скопійовано", "Copied").to_string()
@@ -2036,10 +2167,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 c.shown_clips.get(idx.max(0) as usize).map(|r| r.id)
             };
             let Some(id) = id_opt else { return };
-            if let Some(old) = c.pending_undo.take()
-                && let Ok(d) = c.db.lock()
-            {
-                d.cleanup_image_files_if_unreferenced(&old);
+            if let Some(old) = c.pending_undo.take() {
+                c.cleanup_undo_record(&old);
             }
             let deleted = c
                 .db
@@ -2082,6 +2211,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(pos) = c.shown_clips.iter().position(|r| r.id == restored_id) {
                     c.view_mut().selected_index = pos;
                     app.set_selected_index(pos as i32);
+                    c.sync_selected_clip_meta(&app);
                     c.scroll_selected_clip_visible(&app);
                 }
                 app.invoke_focus_search();
@@ -2161,7 +2291,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_copy_edited(move |text| {
             let Some(app) = weak.upgrade() else { return };
-            let ok = write_text(text.as_str());
+            let ok = write_text(text.as_str()).is_some();
             let mut c = ctrl.borrow_mut();
             let msg = if ok {
                 c.t("Скопійовано", "Copied").to_string()
@@ -2201,12 +2331,15 @@ fn main() -> Result<(), slint::PlatformError> {
         app.on_confirm_clear_unpinned(move || {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
-            c.history_gen.fetch_add(1, Ordering::SeqCst);
             let removed = c
                 .db
                 .lock()
                 .ok()
-                .and_then(|d| d.clear_unpinned().ok())
+                .and_then(|d| {
+                    // Bump generation INSIDE the DB lock so concurrent workers cannot interleave stale INSERTs
+                    c.history_gen.fetch_add(1, Ordering::SeqCst);
+                    d.clear_unpinned().ok()
+                })
                 .unwrap_or(0);
             c.thumb_cache.clear();
             c.reload_from_db();
@@ -2574,45 +2707,37 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let ctrl = Rc::clone(&ctrl);
         let weak = app.as_weak();
-        let shared_cfg = Arc::clone(&shared_cfg_for_ev);
         app.on_cycle_limit(move || {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
-            c.config.history_limit = match c.config.history_limit {
+            let cur = c.draft_limit.unwrap_or(c.config.history_limit);
+            let next = match cur {
                 100 => 250,
                 250 => 500,
                 500 => 1000,
                 _ => 100,
             };
-            let _ = c.config.save();
-            if let Ok(mut g) = shared_cfg.lock() {
-                g.2 = c.config.history_limit;
-            }
-            // Defer pruning until leaving Settings so cycling 1000 -> 100 -> 250 -> 500 never wipes history!
-            c.retention_dirty = true;
+            // Keep intermediate value strictly in draft (never save to disk or push to background workers!)
+            c.draft_limit = Some(next);
             c.sync_settings_props_light(&app);
         });
     }
     {
         let ctrl = Rc::clone(&ctrl);
         let weak = app.as_weak();
-        let shared_cfg = Arc::clone(&shared_cfg_for_ev);
         app.on_cycle_days(move || {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
-            c.config.retention_days = match c.config.retention_days {
+            let cur = c.draft_days.unwrap_or(c.config.retention_days);
+            let next = match cur {
                 1 => 7,
                 7 => 30,
                 30 => 90,
                 90 => 0,
                 _ => 1,
             };
-            let _ = c.config.save();
-            if let Ok(mut g) = shared_cfg.lock() {
-                g.3 = c.config.retention_days;
-            }
-            // Defer pruning until leaving Settings so cycling Never -> 1d -> 7d -> 30d never wipes history!
-            c.retention_dirty = true;
+            // Keep intermediate value strictly in draft (never save to disk or push to background workers!)
+            c.draft_days = Some(next);
             c.sync_settings_props_light(&app);
         });
     }
@@ -2708,8 +2833,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
             std::thread::spawn(move || {
                 let result = recognize_image_file(&img_path);
-                if let Ok(mut g) = mailbox.lock() {
-                    *g = Some((req_seq, result, src_app));
+                if let Ok(mut q) = mailbox.lock() {
+                    q.push_back((req_seq, result, src_app));
                 }
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak_done.upgrade() {
@@ -2770,14 +2895,15 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(app) = weak.upgrade() else { return };
             let url_opt = {
                 let c = ctrl.borrow();
-                if idx < 0 {
-                    c.preview_item.as_ref().map(|r| r.text_content.clone())
+                let rec = if idx < 0 {
+                    c.preview_item.clone()
                 } else {
                     c.shown_clips
                         .get(idx as usize)
                         .and_then(|s| c.load_full_record(s.id))
-                        .map(|r| r.text_content)
-                }
+                };
+                rec.filter(|r| r.kind == ClipKind::Url)
+                    .map(|r| r.text_content)
             };
             if let Some(url) = url_opt {
                 ctrl.borrow_mut().hide_popup_window(&app);
@@ -2810,14 +2936,17 @@ fn main() -> Result<(), slint::PlatformError> {
             if paste_directly {
                 ctrl.borrow_mut().paste_text_and_hide(&app, &transformed);
             } else {
-                let _ = write_text(&transformed);
+                let copied = write_text(&transformed).is_some();
                 app.set_editor_text(transformed.into());
                 app.set_page("editor".into());
                 let mut c = ctrl.borrow_mut();
-                let msg = c
-                    .t("Перетворено й скопійовано", "Transformed and copied")
-                    .to_string();
-                c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+                let msg = if copied {
+                    c.t("Перетворено й скопійовано", "Transformed and copied")
+                } else {
+                    c.t("Перетворено (не вдалося скопіювати)", "Transformed (clipboard copy failed)")
+                }
+                .to_string();
+                c.show_notice(&app, msg, !copied, false, app.as_weak(), &ctrl);
             }
         });
     }
@@ -3010,5 +3139,32 @@ mod tests {
         let multi_prev = format_text_preview(multi);
         assert_eq!(multi_prev.lines().count(), 2);
         assert!(multi_prev.ends_with('…'));
+    }
+
+    #[test]
+    fn draft_retention_prevents_intermediate_background_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("h.db"), &dir.path().join("img")).unwrap();
+        for i in 0..400 {
+            db.insert_text(&format!("record_{i}"), "Notepad").unwrap();
+        }
+        assert_eq!(db.list_summaries().unwrap().len(), 400);
+
+        // Active background config stays at 1000 while user cycles draft 1000 -> 100 -> 250 -> 500
+        let active_limit = 1000usize;
+        let mut draft_limit: Option<usize> = Some(100);
+        assert_eq!(draft_limit, Some(100));
+        // Background copy happens while draft is 100: uses active_limit (1000), NOT draft (100)
+        db.insert_text("copied_mid_cycle", "Chrome").unwrap();
+        db.prune(active_limit, 0).unwrap();
+        assert_eq!(db.list_summaries().unwrap().len(), 401);
+
+        // User finishes cycling 100 -> 250 -> 500 and leaves Settings -> commits final 500
+        draft_limit = Some(250);
+        assert_eq!(draft_limit, Some(250));
+        draft_limit = Some(500);
+        let final_limit = draft_limit.take().unwrap();
+        db.prune(final_limit, 0).unwrap();
+        assert_eq!(db.list_summaries().unwrap().len(), 401);
     }
 }

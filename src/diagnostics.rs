@@ -122,6 +122,16 @@ pub fn has_crash_log() -> bool {
         .unwrap_or(false)
 }
 
+const ALLOWED_CRASH_LINE_PREFIXES: &[&str] = &[
+    CRASH_HEADER,
+    "Time: ",
+    "Version: ",
+    "OS: ",
+    "Install: ",
+    "Thread: ",
+    "Location: ",
+];
+
 pub fn read_latest_crash_entry(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
@@ -132,11 +142,26 @@ pub fn read_latest_crash_entry(path: &Path) -> Option<String> {
         Some(idx) => trimmed[idx..].trim(),
         None => trimmed,
     };
+    // Strictly whitelist structured metadata lines so legacy `Message:` or arbitrary text
+    // can never be injected into a prefilled GitHub URL.
+    let sanitized: Vec<&str> = latest
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            ALLOWED_CRASH_LINE_PREFIXES
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .collect();
+    if sanitized.is_empty() {
+        return None;
+    }
+    let joined = sanitized.join("\n");
     let mut out = String::new();
-    for ch in latest.chars().take(MAX_URL_LOG_CHARS) {
+    for ch in joined.chars().take(MAX_URL_LOG_CHARS) {
         out.push(ch);
     }
-    if latest.chars().count() > MAX_URL_LOG_CHARS {
+    if joined.chars().count() > MAX_URL_LOG_CHARS {
         out.push_str("\n...(truncated)");
     }
     Some(out)
@@ -288,6 +313,14 @@ mod tests {
         assert!(len <= MAX_CRASH_LOG_BYTES);
         let newest = read_latest_crash_entry(&path).expect("newest");
         assert!(newest.contains("src/main.rs:349:1"));
+
+        // Legacy Message: lines must be stripped by the strict whitelist
+        let legacy = "--- SparkClip Crash ---\nTime: 2026-12-23 00:00:00 UTC\nLocation: src/x.rs:1:1\nMessage: super_secret_clipboard_text\n";
+        fs::write(&path, legacy).expect("write legacy");
+        let safe = read_latest_crash_entry(&path).expect("safe");
+        assert!(safe.contains("Location: src/x.rs:1:1"));
+        assert!(!safe.contains("super_secret_clipboard_text"));
+        assert!(!safe.contains("Message:"));
     }
 
     #[test]

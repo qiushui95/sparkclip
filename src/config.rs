@@ -240,27 +240,42 @@ pub struct ConfigLoadResult {
 }
 
 impl Config {
-    pub fn load_checked() -> ConfigLoadResult {
-        let path = Self::config_path();
-        match fs::read_to_string(&path) {
-            Ok(raw) => match toml::from_str::<Config>(&raw) {
-                Ok(cfg) => ConfigLoadResult {
-                    config: cfg,
-                    corrupted: false,
-                },
-                Err(_) => {
-                    // Preserve the corrupted file for user inspection; never overwrite it silently
+    pub fn load_checked_from(path: &std::path::Path, existing_db_path: Option<&std::path::Path>) -> ConfigLoadResult {
+        match fs::read_to_string(path) {
+            Ok(raw) => {
+                if raw.trim().is_empty() {
                     let backup = path.with_extension("toml.corrupt");
-                    let _ = fs::copy(&path, &backup);
-                    ConfigLoadResult {
+                    let _ = fs::copy(path, &backup);
+                    return ConfigLoadResult {
                         config: Self::default(),
                         corrupted: true,
+                    };
+                }
+                match toml::from_str::<Config>(&raw) {
+                    Ok(cfg) => ConfigLoadResult {
+                        config: cfg,
+                        corrupted: false,
+                    },
+                    Err(_) => {
+                        let backup = path.with_extension("toml.corrupt");
+                        let _ = fs::copy(path, &backup);
+                        ConfigLoadResult {
+                            config: Self::default(),
+                            corrupted: true,
+                        }
                     }
                 }
-            },
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // If history.db already exists, a missing config.toml is unexpected -> enter safe mode
+                if existing_db_path.is_some_and(|db| db.exists()) {
+                    return ConfigLoadResult {
+                        config: Self::default(),
+                        corrupted: true,
+                    };
+                }
                 let cfg = Self::default();
-                let _ = cfg.save();
+                let _ = cfg.save_to(path);
                 ConfigLoadResult {
                     config: cfg,
                     corrupted: false,
@@ -273,23 +288,37 @@ impl Config {
         }
     }
 
+    pub fn load_checked() -> ConfigLoadResult {
+        Self::load_checked_from(&Self::config_path(), Some(&Self::db_path()))
+    }
+
     pub fn load() -> Self {
         Self::load_checked().config
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir)?;
+    /// Writes configuration strictly atomically via temp file + sync + rename.
+    /// Never falls back to in-place truncation, so an interrupted write preserves the prior file.
+    pub fn save_to(&self, target: &std::path::Path) -> std::io::Result<()> {
+        let dir = target.parent().unwrap_or_else(|| std::path::Path::new("."));
+        fs::create_dir_all(dir)?;
         let content = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let target = Self::config_path();
         let tmp = dir.join(format!("config.toml.tmp.{}", std::process::id()));
-        fs::write(&tmp, &content)?;
-        if fs::rename(&tmp, &target).is_err() {
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+        }
+        if let Err(e) = fs::rename(&tmp, target) {
             let _ = fs::remove_file(&tmp);
-            fs::write(&target, &content)?;
+            return Err(e);
         }
         Ok(())
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&Self::config_path())
     }
 
     pub fn push_recent_emoji(&mut self, glyph: &str) {
@@ -310,24 +339,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn atomic_save_and_corrupt_config_detection() {
+    fn load_checked_detects_corrupt_empty_and_missing_with_db_and_save_is_atomic() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
+        let fake_db = dir.path().join("history.db");
+
+        // 1. Corrupted TOML -> flagged corrupted, backup created, original intact
         fs::write(&cfg_path, "history_limit = \"not_a_number\"\n").unwrap();
+        let res = Config::load_checked_from(&cfg_path, None);
+        assert!(res.corrupted);
+        assert!(cfg_path.with_extension("toml.corrupt").exists());
 
-        let raw = fs::read_to_string(&cfg_path).unwrap();
-        assert!(toml::from_str::<Config>(&raw).is_err());
+        // 2. Empty 0-byte config -> flagged corrupted (does NOT silently accept serde defaults)
+        fs::write(&cfg_path, "   \n").unwrap();
+        let res_empty = Config::load_checked_from(&cfg_path, None);
+        assert!(res_empty.corrupted);
 
-        // Atomic write via temp + rename round-trips cleanly
-        let tmp = dir.path().join("config.toml.tmp");
+        // 3. Missing config when history.db already exists -> flagged corrupted (safe mode)
+        let _ = fs::remove_file(&cfg_path);
+        fs::write(&fake_db, b"sqlite").unwrap();
+        let res_missing = Config::load_checked_from(&cfg_path, Some(&fake_db));
+        assert!(res_missing.corrupted);
+        assert!(!cfg_path.exists(), "Must not overwrite missing config when DB already exists");
+
+        // 4. Atomic save_to + load_checked_from round-trip
         let cfg = Config {
             history_limit: 250,
+            retention_days: 90,
             ..Config::default()
         };
-        let toml_s = toml::to_string_pretty(&cfg).unwrap();
-        fs::write(&tmp, &toml_s).unwrap();
-        fs::rename(&tmp, &cfg_path).unwrap();
-        let loaded: Config = toml::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(loaded.history_limit, 250);
+        cfg.save_to(&cfg_path).unwrap();
+        let loaded = Config::load_checked_from(&cfg_path, Some(&fake_db));
+        assert!(!loaded.corrupted);
+        assert_eq!(loaded.config.history_limit, 250);
+        assert_eq!(loaded.config.retention_days, 90);
     }
 }
