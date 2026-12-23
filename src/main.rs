@@ -204,12 +204,12 @@ impl Controller {
         }
     }
 
-    fn is_uk(&self) -> bool {
-        self.config.lang == Language::Uk
-    }
-
-    fn t<'a>(&self, uk: &'a str, en: &'a str) -> &'a str {
-        if self.is_uk() { uk } else { en }
+    fn t<'a>(&self, uk: &'a str, en: &'a str, zh: &'a str) -> &'a str {
+        match self.config.lang {
+            Language::Uk => uk,
+            Language::En => en,
+            Language::Zh => zh,
+        }
     }
 
     fn is_picker(&self) -> bool {
@@ -262,7 +262,7 @@ impl Controller {
             Color::from_rgb_u8(0xff, 0xff, 0xff)
         });
 
-        app.global::<I18n>().set_uk(self.is_uk());
+        app.global::<I18n>().set_lang(self.config.lang.as_str().into());
         app.set_material(self.config.material.as_str().into());
 
         if self.hwnd != 0 {
@@ -318,6 +318,7 @@ impl Controller {
             "записи",
             "записів",
             "item",
+            "条",
             self.config.lang,
         );
         app.set_db_summary(format!("{size_str} · {count_str}").into());
@@ -383,7 +384,7 @@ impl Controller {
                 }
                 let hay = match r.kind {
                     ClipKind::Image => format!(
-                        "скриншот скріншот screenshot знімок екрана {} {}x{}",
+                        "скриншот скріншот screenshot знімок екрана 截图 屏幕截图 {} {}x{}",
                         r.source_app, r.image_width, r.image_height
                     ),
                     _ => format!(
@@ -564,6 +565,7 @@ impl Controller {
                     match lang {
                         Language::Uk => "Недавні".into(),
                         Language::En => "Recent".into(),
+                        Language::Zh => "最近使用".into(),
                     },
                     recent_items,
                 ));
@@ -580,7 +582,7 @@ impl Controller {
                 let hits: Vec<&'static GlyphItem> = grp
                     .items
                     .iter()
-                    .filter(|it| it.matches(q, grp.uk, grp.en))
+                    .filter(|it| it.matches(q, grp.uk, grp.en, grp.zh))
                     .collect();
                 if !hits.is_empty() {
                     built_groups.push((grp.icon, grp.title(lang).to_string(), hits));
@@ -871,6 +873,7 @@ impl Controller {
                 .t(
                     "У зображення немає текстової версії",
                     "This image has no text version",
+                    "该图片没有文本版本",
                 )
                 .to_string();
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
@@ -918,11 +921,11 @@ impl Controller {
         let meta = format_clip_meta(&rec, now, lang);
 
         let title = match rec.kind {
-            ClipKind::Image => self.t("Знімок екрана", "Screenshot").to_string(),
-            ClipKind::Text => self.t("Текст", "Text").to_string(),
-            ClipKind::Code => self.t("Фрагмент коду", "Code snippet").to_string(),
-            ClipKind::Url => self.t("Посилання", "Link").to_string(),
-            ClipKind::Color => self.t("Колір", "Color").to_string(),
+            ClipKind::Image => self.t("Знімок екрана", "Screenshot", "屏幕截图").to_string(),
+            ClipKind::Text => self.t("Текст", "Text", "文本").to_string(),
+            ClipKind::Code => self.t("Фрагмент коду", "Code snippet", "代码片段").to_string(),
+            ClipKind::Url => self.t("Посилання", "Link", "链接").to_string(),
+            ClipKind::Color => self.t("Колір", "Color", "颜色").to_string(),
             ClipKind::File => format_file_title(&rec, lang),
         };
 
@@ -989,9 +992,18 @@ impl Controller {
     }
 }
 
-fn quantity(n: usize, one: &str, few: &str, many: &str, en: &str, lang: Language) -> String {
+fn quantity(
+    n: usize,
+    one: &str,
+    few: &str,
+    many: &str,
+    en: &str,
+    zh: &str,
+    lang: Language,
+) -> String {
     match lang {
         Language::En => format!("{n} {en}{}", if n == 1 { "" } else { "s" }),
+        Language::Zh => format!("{n} {zh}"),
         Language::Uk => {
             let m100 = n % 100;
             let m10 = n % 10;
@@ -1015,6 +1027,7 @@ fn time_ago(updated_at: i64, now: i64, lang: Language) -> String {
         return match lang {
             Language::Uk => "щойно".into(),
             Language::En => "just now".into(),
+            Language::Zh => "刚刚".into(),
         };
     }
     let mins = diff / 60;
@@ -1022,6 +1035,7 @@ fn time_ago(updated_at: i64, now: i64, lang: Language) -> String {
         return match lang {
             Language::Uk => format!("{mins} хв тому"),
             Language::En => format!("{mins}m ago"),
+            Language::Zh => format!("{mins} 分钟前"),
         };
     }
     let hours = mins / 60;
@@ -1029,12 +1043,14 @@ fn time_ago(updated_at: i64, now: i64, lang: Language) -> String {
         return match lang {
             Language::Uk => format!("{hours} год тому"),
             Language::En => format!("{hours}h ago"),
+            Language::Zh => format!("{hours} 小时前"),
         };
     }
     let days = hours / 24;
     match lang {
         Language::Uk => format!("{days} дн тому"),
         Language::En => format!("{days}d ago"),
+        Language::Zh => format!("{days} 天前"),
     }
 }
 
@@ -1043,13 +1059,13 @@ fn format_size(bytes: u64, lang: Language) -> String {
         let mb = bytes as f64 / (1024.0 * 1024.0);
         match lang {
             Language::Uk => format!("{mb:.1} МБ"),
-            Language::En => format!("{mb:.1} MB"),
+            Language::En | Language::Zh => format!("{mb:.1} MB"),
         }
     } else {
         let kb = ((bytes + 1023) / 1024).max(1);
         match lang {
             Language::Uk => format!("{kb} КБ"),
-            Language::En => format!("{kb} KB"),
+            Language::En | Language::Zh => format!("{kb} KB"),
         }
     }
 }
@@ -1058,7 +1074,7 @@ fn format_file_title_list(files: &[String], lang: Language) -> String {
     if files.len() == 1 {
         files[0].clone()
     } else {
-        quantity(files.len(), "файл", "файли", "файлів", "file", lang)
+        quantity(files.len(), "файл", "файли", "файлів", "file", "个文件", lang)
     }
 }
 
@@ -1072,6 +1088,7 @@ fn format_summary_title(rec: &ClipSummary, lang: Language) -> (String, String) {
             match lang {
                 Language::Uk => "Знімок екрана".into(),
                 Language::En => "Screenshot".into(),
+                Language::Zh => "屏幕截图".into(),
             },
             String::new(),
         ),
@@ -1144,7 +1161,7 @@ fn format_summary_meta(rec: &ClipSummary, now: i64, lang: Language) -> String {
         ClipKind::Text => {
             let lines = rec.line_count;
             let metric = if lines > 2 {
-                quantity(lines, "рядок", "рядки", "рядків", "line", lang)
+                quantity(lines, "рядок", "рядки", "рядків", "line", "行", lang)
             } else {
                 quantity(
                     rec.text_chars,
@@ -1152,6 +1169,7 @@ fn format_summary_meta(rec: &ClipSummary, now: i64, lang: Language) -> String {
                     "символи",
                     "символів",
                     "character",
+                    "个字符",
                     lang,
                 )
             };
@@ -1185,7 +1203,7 @@ fn format_clip_meta(rec: &ClipRecord, now: i64, lang: Language) -> String {
         ClipKind::Text => {
             let lines = rec.text_content.lines().count();
             let metric = if lines > 2 {
-                quantity(lines, "рядок", "рядки", "рядків", "line", lang)
+                quantity(lines, "рядок", "рядки", "рядків", "line", "行", lang)
             } else {
                 quantity(
                     rec.text_content.chars().count(),
@@ -1193,6 +1211,7 @@ fn format_clip_meta(rec: &ClipRecord, now: i64, lang: Language) -> String {
                     "символи",
                     "символів",
                     "character",
+                    "个字符",
                     lang,
                 )
             };
@@ -1342,7 +1361,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let service = start_background_service(
         config.hotkey.clone(),
         config.emoji_hotkey.clone(),
-        config.lang == Language::Uk,
+        config.lang,
         move |ev| match ev {
             ServiceEvent::ClipboardChanged => {
                 let (ignore_pw, excluded, limit, days, paused) = cfg_for_clip
@@ -1513,10 +1532,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 _ if s.starts_with("__hotkey_failed:") => {
                     let hk = &s["__hotkey_failed:".len()..];
                     let mut c = ctrl.borrow_mut();
-                    let msg = if c.is_uk() {
-                        format!("Гаряча клавіша {hk} вже зайнята іншою програмою")
-                    } else {
-                        format!("Hotkey {hk} is already in use by another app")
+                    let msg = match c.config.lang {
+                        Language::Uk => format!("Гаряча клавіша {hk} вже зайнята іншою програмою"),
+                        Language::En => format!("Hotkey {hk} is already in use by another app"),
+                        Language::Zh => format!("快捷键 {hk} 已被其他程序占用"),
                     };
                     c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                     return;
@@ -1536,20 +1555,36 @@ fn main() -> Result<(), slint::PlatformError> {
                             app.set_editor_text(text.into());
                             app.set_page("editor".into());
                             let msg = c
-                                .t("Текст розпізнано й скопійовано", "Text recognized and copied")
+                                .t(
+                                    "Текст розпізнано й скопійовано",
+                                    "Text recognized and copied",
+                                    "文本已识别并复制",
+                                )
                                 .to_string();
                             c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
                         }
                         Err(err) => {
                             let msg = if err == "no_text" {
-                                c.t("На зображенні не знайдено тексту", "No text found in image")
-                                    .to_string()
+                                c.t(
+                                    "На зображенні не знайдено тексту",
+                                    "No text found in image",
+                                    "图片中未识别到文本",
+                                )
+                                .to_string()
                             } else if err == "no_language_pack" {
-                                c.t("Не знайдено мовних пакетів OCR у Windows", "No Windows OCR language pack installed")
-                                    .to_string()
+                                c.t(
+                                    "Не знайдено мовних пакетів OCR у Windows",
+                                    "No Windows OCR language pack installed",
+                                    "未安装 Windows OCR 语言包",
+                                )
+                                .to_string()
                             } else {
-                                c.t("Помилка розпізнавання тексту", "OCR recognition failed")
-                                    .to_string()
+                                c.t(
+                                    "Помилка розпізнавання тексту",
+                                    "OCR recognition failed",
+                                    "文字识别失败",
+                                )
+                                .to_string()
                             };
                             c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                         }
@@ -1581,7 +1616,11 @@ fn main() -> Result<(), slint::PlatformError> {
                                 c.latest_release = None;
                                 c.sync_settings_props(&app);
                                 let msg = c
-                                    .t("У вас остання версія", "You're up to date")
+                                    .t(
+                                        "У вас остання версія",
+                                        "You're up to date",
+                                        "已是最新版本",
+                                    )
                                     .to_string();
                                 c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
                             }
@@ -1589,7 +1628,11 @@ fn main() -> Result<(), slint::PlatformError> {
                         Err(_) => {
                             if manual {
                                 let msg = c
-                                    .t("Не вдалося перевірити оновлення", "Could not check for updates")
+                                    .t(
+                                        "Не вдалося перевірити оновлення",
+                                        "Could not check for updates",
+                                        "无法检查更新",
+                                    )
                                     .to_string();
                                 c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                             }
@@ -1871,9 +1914,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 rec.map(|r| c.write_clip_to_clipboard(&r, false)).unwrap_or(false)
             };
             let msg = if ok {
-                c.t("Скопійовано", "Copied").to_string()
+                c.t("Скопійовано", "Copied", "已复制").to_string()
             } else {
-                c.t("Не вдалося скопіювати", "Copy failed").to_string()
+                c.t("Не вдалося скопіювати", "Copy failed", "复制失败")
+                    .to_string()
             };
             c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
         });
@@ -1910,9 +1954,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 c.render_current_section(&app);
             }
             let msg = if pinned_now {
-                c.t("Закріплено", "Pinned").to_string()
+                c.t("Закріплено", "Pinned", "已固定").to_string()
             } else {
-                c.t("Відкріплено", "Unpinned").to_string()
+                c.t("Відкріплено", "Unpinned", "已取消固定").to_string()
             };
             c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
             app.invoke_focus_search();
@@ -1949,7 +1993,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     app.set_page("list".into());
                 }
                 c.render_current_section(&app);
-                let msg = c.t("Запис видалено", "Item deleted").to_string();
+                let msg = c
+                    .t("Запис видалено", "Item deleted", "记录已删除")
+                    .to_string();
                 c.show_notice(&app, msg, false, true, app.as_weak(), &ctrl);
                 app.invoke_focus_search();
             }
@@ -2058,9 +2104,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let ok = write_text(text.as_str());
             let mut c = ctrl.borrow_mut();
             let msg = if ok {
-                c.t("Скопійовано", "Copied").to_string()
+                c.t("Скопійовано", "Copied", "已复制").to_string()
             } else {
-                c.t("Не вдалося скопіювати", "Copy failed").to_string()
+                c.t("Не вдалося скопіювати", "Copy failed", "复制失败")
+                    .to_string()
             };
             c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
         });
@@ -2078,13 +2125,15 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Ok(mut g) = shared_cfg.lock() {
                 g.4 = c.paused;
             }
-            c.service.update_tray(c.is_uk(), c.paused);
+            c.service.update_tray(c.config.lang, c.paused);
             app.set_paused(c.paused);
             if c.is_picker() || !c.paused {
                 let msg = if c.paused {
-                    c.t("Запис на паузі", "Recording paused").to_string()
+                    c.t("Запис на паузі", "Recording paused", "已暂停记录")
+                        .to_string()
                 } else {
-                    c.t("Запис відновлено", "Recording resumed").to_string()
+                    c.t("Запис відновлено", "Recording resumed", "已恢复记录")
+                        .to_string()
                 };
                 c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
             }
@@ -2110,10 +2159,10 @@ fn main() -> Result<(), slint::PlatformError> {
             c.view_mut().scroll_y = 0.0;
             app.set_list_scroll_y(0.0);
             c.render_current_section(&app);
-            let msg = if c.is_uk() {
-                format!("Видалено записів: {removed}")
-            } else {
-                format!("Items removed: {removed}")
+            let msg = match c.config.lang {
+                Language::Uk => format!("Видалено записів: {removed}"),
+                Language::En => format!("Items removed: {removed}"),
+                Language::Zh => format!("已清除 {removed} 条记录"),
             };
             c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
             app.invoke_focus_search();
@@ -2242,7 +2291,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut c = ctrl.borrow_mut();
             c.config.lang = Language::from_str_lossy(lang.as_str());
             let _ = c.config.save();
-            c.service.update_tray(c.is_uk(), c.paused);
+            c.service.update_tray(c.config.lang, c.paused);
             c.apply_theme(&app);
             c.render_current_section(&app);
         });
@@ -2271,7 +2320,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     c.config.startup = false;
                     let _ = c.config.save();
                 } else {
-                    let msg = c.t("Запит UAC скасовано", "UAC prompt cancelled").to_string();
+                    let msg = c
+                        .t("Запит UAC скасовано", "UAC prompt cancelled", "已取消 UAC 授权")
+                        .to_string();
                     c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 }
             } else if set_autostart(next) {
@@ -2294,7 +2345,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     if c.popup_visible {
                         c.start_focus_watcher(&app, &ctrl);
                     }
-                    let msg = c.t("Запит UAC скасовано", "UAC prompt cancelled").to_string();
+                    let msg = c
+                        .t("Запит UAC скасовано", "UAC prompt cancelled", "已取消 UAC 授权")
+                        .to_string();
                     c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 }
             } else if is_running_elevated() {
@@ -2308,6 +2361,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         .t(
                             "Вимкнено (застосується після перезапуску)",
                             "Disabled (takes effect after restart)",
+                            "已关闭（重启后生效）",
                         )
                         .to_string();
                     c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
@@ -2329,11 +2383,14 @@ fn main() -> Result<(), slint::PlatformError> {
                         .t(
                             "Режим Адміністратора вимкнено",
                             "Administrator mode disabled",
+                            "已关闭管理员模式",
                         )
                         .to_string();
                     c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
                 } else {
-                    let msg = c.t("Запит UAC скасовано", "UAC prompt cancelled").to_string();
+                    let msg = c
+                        .t("Запит UAC скасовано", "UAC prompt cancelled", "已取消 UAC 授权")
+                        .to_string();
                     c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 }
                 c.sync_settings_props(&app);
@@ -2354,12 +2411,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     c.t(
                         "Вбудований Windows Win+V вимкнено",
                         "Built-in Windows Win+V disabled",
+                        "已禁用系统自带 Windows Win+V",
                     )
                     .to_string()
                 } else {
                     c.t(
                         "Вбудований Windows Win+V увімкнено",
                         "Built-in Windows Win+V re-enabled",
+                        "已重新启用系统自带 Windows Win+V",
                     )
                     .to_string()
                 };
@@ -2509,6 +2568,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     .t(
                         "Укажіть назву файлу з розширенням .exe",
                         "Enter a filename ending in .exe",
+                        "请输入以 .exe 结尾的程序名",
                     )
                     .to_string();
                 c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
@@ -2519,7 +2579,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 .iter()
                 .any(|e| e.eq_ignore_ascii_case(exe))
             {
-                let msg = c.t("Програма вже у списку", "Already excluded").to_string();
+                let msg = c
+                    .t("Програма вже у списку", "Already excluded", "该程序已在排除列表中")
+                    .to_string();
                 c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 return;
             }
@@ -2587,10 +2649,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = app.as_weak();
         app.on_save_image(move || {
             let Some(app) = weak.upgrade() else { return };
-            let (hwnd, path_opt) = {
+            let (hwnd, lang, path_opt) = {
                 let c = ctrl.borrow();
                 (
                     c.hwnd,
+                    c.config.lang,
                     c.preview_item
                         .as_ref()
                         .and_then(|r| r.image_path.clone())
@@ -2600,7 +2663,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(src_path) = path_opt else { return };
             // Pause focus watcher so native Save File modal dialog does not dismiss SparkClip
             ctrl.borrow().focus_timer.stop();
-            let res = save_png_dialog(hwnd, &src_path);
+            let res = save_png_dialog(hwnd, &src_path, lang);
             {
                 let mut c = ctrl.borrow_mut();
                 if c.popup_visible {
@@ -2608,13 +2671,19 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 match res {
                     Ok(Some(_dest)) => {
-                        let msg = c.t("Зображення збережено", "Image saved").to_string();
+                        let msg = c
+                            .t("Зображення збережено", "Image saved", "图片已保存")
+                            .to_string();
                         c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
                     }
                     Ok(None) => {}
                     Err(_) => {
                         let msg = c
-                            .t("Не вдалося зберегти PNG", "Failed to save PNG")
+                            .t(
+                                "Не вдалося зберегти PNG",
+                                "Failed to save PNG",
+                                "保存 PNG 失败",
+                            )
                             .to_string();
                         c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                     }
@@ -2676,7 +2745,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 app.set_page("editor".into());
                 let mut c = ctrl.borrow_mut();
                 let msg = c
-                    .t("Перетворено й скопійовано", "Transformed and copied")
+                    .t(
+                        "Перетворено й скопійовано",
+                        "Transformed and copied",
+                        "已转换并复制",
+                    )
                     .to_string();
                 c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
             }
@@ -2789,6 +2862,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .t(
                     "Завантаження та перевірка SHA-256…",
                     "Downloading & verifying SHA-256…",
+                    "正在下载并校验 SHA-256…",
                 )
                 .to_string();
             app.set_update_status(downloading_msg.into());
@@ -2835,5 +2909,51 @@ mod tests {
         let multi_prev = format_text_preview(multi);
         assert_eq!(multi_prev.lines().count(), 2);
         assert!(multi_prev.ends_with('…'));
+    }
+
+    #[test]
+    fn chinese_quantity_time_size_and_file_titles() {
+        assert_eq!(
+            quantity(1, "запис", "записи", "записів", "item", "条", Language::Zh),
+            "1 条"
+        );
+        assert_eq!(
+            quantity(42, "рядок", "рядки", "рядків", "line", "行", Language::Zh),
+            "42 行"
+        );
+        assert_eq!(
+            quantity(
+                12,
+                "символ",
+                "символи",
+                "символів",
+                "character",
+                "个字符",
+                Language::Zh
+            ),
+            "12 个字符"
+        );
+
+        let now = 1_000_000;
+        assert_eq!(time_ago(now - 10, now, Language::Zh), "刚刚");
+        assert_eq!(time_ago(now - 5 * 60, now, Language::Zh), "5 分钟前");
+        assert_eq!(time_ago(now - 3 * 3600, now, Language::Zh), "3 小时前");
+        assert_eq!(time_ago(now - 2 * 86_400, now, Language::Zh), "2 天前");
+
+        assert_eq!(format_size(512, Language::Zh), "1 KB");
+        assert_eq!(format_size(2048, Language::Zh), "2 KB");
+        assert_eq!(format_size(2 * 1024 * 1024, Language::Zh), "2.0 MB");
+
+        assert_eq!(
+            format_file_title_list(&["report.pdf".to_string()], Language::Zh),
+            "report.pdf"
+        );
+        assert_eq!(
+            format_file_title_list(
+                &["a.txt".to_string(), "b.txt".to_string(), "c.txt".to_string()],
+                Language::Zh
+            ),
+            "3 个文件"
+        );
     }
 }

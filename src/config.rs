@@ -1,12 +1,23 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Uk,
     En,
+    Zh,
+}
+
+impl<'de> Deserialize<'de> for Language {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_str_lossy(&raw))
+    }
 }
 
 impl Language {
@@ -14,15 +25,71 @@ impl Language {
         match self {
             Self::Uk => "uk",
             Self::En => "en",
+            Self::Zh => "zh",
         }
     }
 
     pub fn from_str_lossy(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
-            "en" => Self::En,
-            _ => Self::Uk,
+        match s.trim().to_ascii_lowercase().as_str() {
+            "uk" => Self::Uk,
+            "zh" | "zh-cn" | "zh-hans" => Self::Zh,
+            _ => Self::En,
         }
     }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::En => 0,
+            Self::Uk => 1,
+            Self::Zh => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Uk,
+            2 => Self::Zh,
+            _ => Self::En,
+        }
+    }
+
+    pub fn from_locale_tag(tag: &str) -> Self {
+        let lower = tag.trim().to_ascii_lowercase();
+        if lower.starts_with("zh") {
+            Self::Zh
+        } else if lower.starts_with("uk") {
+            Self::Uk
+        } else {
+            Self::En
+        }
+    }
+}
+
+pub fn detect_system_language() -> Language {
+    use windows::Win32::Globalization::{
+        GetUserDefaultLocaleName, GetUserDefaultUILanguage, LCIDToLocaleName,
+    };
+
+    let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
+    let len = unsafe {
+        let ui_lang = GetUserDefaultUILanguage();
+        let n = LCIDToLocaleName(u32::from(ui_lang), Some(&mut buf), 0);
+        if n > 0 {
+            n as usize
+        } else {
+            GetUserDefaultLocaleName(&mut buf) as usize
+        }
+    };
+    if len == 0 {
+        return Language::En;
+    }
+    let slice_len = len.min(buf.len());
+    let end = buf[..slice_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(slice_len);
+    let tag = String::from_utf16_lossy(&buf[..end]);
+    Language::from_locale_tag(&tag)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,23 +295,35 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        match fs::read_to_string(&path) {
+        Self::load_from_path(&Self::config_path(), detect_system_language)
+    }
+
+    fn load_from_path<F>(path: &Path, detect_lang: F) -> Self
+    where
+        F: FnOnce() -> Language,
+    {
+        match fs::read_to_string(path) {
             Ok(raw) => toml::from_str(&raw).unwrap_or_default(),
             Err(_) => {
-                let cfg = Self::default();
-                let _ = cfg.save();
+                let mut cfg = Self::default();
+                cfg.lang = detect_lang();
+                let _ = cfg.save_to_path(path);
                 cfg
             }
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir)?;
+        self.save_to_path(&Self::config_path())
+    }
+
+    fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
         let content = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(Self::config_path(), content)
+        fs::write(path, content)
     }
 
     pub fn push_recent_emoji(&mut self, glyph: &str) {
@@ -257,5 +336,106 @@ impl Config {
         self.recent_symbols.retain(|g| g != glyph);
         self.recent_symbols.insert(0, glyph.to_string());
         self.recent_symbols.truncate(8);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_roundtrip_and_lossy_parsing() {
+        assert_eq!(Language::En.as_str(), "en");
+        assert_eq!(Language::Uk.as_str(), "uk");
+        assert_eq!(Language::Zh.as_str(), "zh");
+
+        assert_eq!(Language::from_str_lossy("en"), Language::En);
+        assert_eq!(Language::from_str_lossy("EN"), Language::En);
+        assert_eq!(Language::from_str_lossy("uk"), Language::Uk);
+        assert_eq!(Language::from_str_lossy("UK"), Language::Uk);
+        assert_eq!(Language::from_str_lossy("zh"), Language::Zh);
+        assert_eq!(Language::from_str_lossy("zh-cn"), Language::Zh);
+        assert_eq!(Language::from_str_lossy("ZH-CN"), Language::Zh);
+        assert_eq!(Language::from_str_lossy("zh-hans"), Language::Zh);
+        assert_eq!(Language::from_str_lossy("Zh-Hans"), Language::Zh);
+        assert_eq!(Language::from_str_lossy("fr"), Language::En);
+        assert_eq!(Language::from_str_lossy(""), Language::En);
+    }
+
+    #[test]
+    fn language_u8_roundtrip() {
+        for lang in [Language::En, Language::Uk, Language::Zh] {
+            assert_eq!(Language::from_u8(lang.to_u8()), lang);
+        }
+        assert_eq!(Language::En.to_u8(), 0);
+        assert_eq!(Language::Uk.to_u8(), 1);
+        assert_eq!(Language::Zh.to_u8(), 2);
+        assert_eq!(Language::from_u8(99), Language::En);
+    }
+
+    #[test]
+    fn language_toml_serialize_and_deserialize() {
+        let mut cfg = Config::default();
+        cfg.lang = Language::Zh;
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
+        assert!(serialized.contains("lang = \"zh\""));
+
+        let parsed: Config = toml::from_str(&serialized).expect("deserialize zh");
+        assert_eq!(parsed.lang, Language::Zh);
+
+        let zh_cn: Config = toml::from_str("lang = \"zh-CN\"\nhistory_limit = 123\n")
+            .expect("deserialize zh-CN");
+        assert_eq!(zh_cn.lang, Language::Zh);
+        assert_eq!(zh_cn.history_limit, 123);
+
+        let zh_hans: Config =
+            toml::from_str("lang = \"zh-Hans\"\n").expect("deserialize zh-Hans");
+        assert_eq!(zh_hans.lang, Language::Zh);
+
+        let unknown: Config = toml::from_str("lang = \"ja\"\nhistory_limit = 77\n")
+            .expect("unknown lang should fallback safely");
+        assert_eq!(unknown.lang, Language::En);
+        assert_eq!(unknown.history_limit, 77);
+    }
+
+    #[test]
+    fn locale_tag_mapping() {
+        assert_eq!(Language::from_locale_tag("zh-CN"), Language::Zh);
+        assert_eq!(Language::from_locale_tag("zh-SG"), Language::Zh);
+        assert_eq!(Language::from_locale_tag("zh-Hans"), Language::Zh);
+        assert_eq!(Language::from_locale_tag("zh-TW"), Language::Zh);
+        assert_eq!(Language::from_locale_tag("zh-HK"), Language::Zh);
+        assert_eq!(Language::from_locale_tag("zh"), Language::Zh);
+
+        assert_eq!(Language::from_locale_tag("uk-UA"), Language::Uk);
+        assert_eq!(Language::from_locale_tag("uk"), Language::Uk);
+
+        assert_eq!(Language::from_locale_tag("en-US"), Language::En);
+        assert_eq!(Language::from_locale_tag("ja-JP"), Language::En);
+        assert_eq!(Language::from_locale_tag(""), Language::En);
+    }
+
+    #[test]
+    fn first_launch_detects_and_persists_without_overwriting_existing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("config.toml");
+
+        // 首次启动：无配置文件，自动使用检测到的语言并落盘
+        let loaded = Config::load_from_path(&path, || Language::Zh);
+        assert_eq!(loaded.lang, Language::Zh);
+        assert!(path.exists());
+        let saved_raw = fs::read_to_string(&path).expect("read persisted config");
+        assert!(saved_raw.contains("lang = \"zh\""));
+
+        // 已有配置文件：不被系统语言检测覆盖
+        fs::write(&path, "lang = \"uk\"\n").expect("write existing config");
+        let existing = Config::load_from_path(&path, || Language::Zh);
+        assert_eq!(existing.lang, Language::Uk);
+    }
+
+    #[test]
+    fn detect_system_language_smoke() {
+        let lang = detect_system_language();
+        assert!(matches!(lang, Language::En | Language::Uk | Language::Zh));
     }
 }

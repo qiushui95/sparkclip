@@ -1,6 +1,7 @@
+use crate::config::Language;
 use crate::win32::system::to_wide;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -172,7 +173,7 @@ impl ParsedHotkey {
 static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_MAIN_KEY: AtomicU32 = AtomicU32::new(0);
 static HOOK_EMOJI_KEY: AtomicU32 = AtomicU32::new(0);
-static TRAY_UK: AtomicBool = AtomicBool::new(true);
+static TRAY_LANG: AtomicU8 = AtomicU8::new(0);
 static TRAY_PAUSED: AtomicBool = AtomicBool::new(false);
 static EVENT_TX: OnceLock<mpsc::Sender<ServiceEvent>> = OnceLock::new();
 static CURRENT_KEYS: std::sync::Mutex<(String, String)> =
@@ -263,8 +264,8 @@ impl ServiceHandle {
         }
     }
 
-    pub fn update_tray(&self, is_uk: bool, paused: bool) {
-        TRAY_UK.store(is_uk, Ordering::SeqCst);
+    pub fn update_tray(&self, lang: Language, paused: bool) {
+        TRAY_LANG.store(lang.to_u8(), Ordering::SeqCst);
         TRAY_PAUSED.store(paused, Ordering::SeqCst);
         let hwnd = HWND(self.hwnd as *mut c_void);
         if !hwnd.0.is_null() {
@@ -287,10 +288,10 @@ impl ServiceHandle {
 pub fn start_background_service(
     main_hotkey: String,
     emoji_hotkey: String,
-    is_uk: bool,
+    lang: Language,
     on_event: impl Fn(ServiceEvent) + Send + 'static,
 ) -> ServiceHandle {
-    TRAY_UK.store(is_uk, Ordering::SeqCst);
+    TRAY_LANG.store(lang.to_u8(), Ordering::SeqCst);
     if let Ok(mut g) = CURRENT_KEYS.lock() {
         *g = (main_hotkey, emoji_hotkey);
     }
@@ -486,6 +487,64 @@ unsafe fn suppress_win_start_menu() {
     let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
+fn tray_tooltip(lang: Language, paused: bool) -> &'static str {
+    match (lang, paused) {
+        (Language::Uk, true) => "SparkClip — запис на паузі",
+        (Language::Uk, false) => "SparkClip — менеджер буфера обміну",
+        (Language::En, true) => "SparkClip — recording paused",
+        (Language::En, false) => "SparkClip — clipboard manager",
+        (Language::Zh, true) => "SparkClip — 已暂停记录",
+        (Language::Zh, false) => "SparkClip — 剪贴板管理器",
+    }
+}
+
+fn tray_menu_labels(
+    lang: Language,
+    paused: bool,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
+    match lang {
+        Language::Uk => (
+            "Відкрити SparkClip",
+            if paused {
+                "Відновити запис"
+            } else {
+                "Призупинити запис"
+            },
+            "Очистити незакріплене",
+            "Налаштування",
+            "Вийти",
+        ),
+        Language::En => (
+            "Open SparkClip",
+            if paused {
+                "Resume recording"
+            } else {
+                "Pause recording"
+            },
+            "Clear unpinned",
+            "Settings",
+            "Quit",
+        ),
+        Language::Zh => (
+            "打开 SparkClip",
+            if paused {
+                "恢复记录"
+            } else {
+                "暂停记录"
+            },
+            "清空未固定项",
+            "设置",
+            "退出",
+        ),
+    }
+}
+
 unsafe fn make_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     let icon = LoadIconW(Some(hinst.into()), PCWSTR(1 as *const u16))
@@ -503,13 +562,8 @@ unsafe fn make_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     };
 
     let paused = TRAY_PAUSED.load(Ordering::Relaxed);
-    let uk = TRAY_UK.load(Ordering::Relaxed);
-    let tip = match (uk, paused) {
-        (true, true) => "SparkClip — запис на паузі",
-        (true, false) => "SparkClip — менеджер буфера обміну",
-        (false, true) => "SparkClip — recording paused",
-        (false, false) => "SparkClip — clipboard manager",
-    };
+    let lang = Language::from_u8(TRAY_LANG.load(Ordering::Relaxed));
+    let tip = tray_tooltip(lang, paused);
     let wide = to_wide(tip);
     let len = wide.len().min(nid.szTip.len());
     nid.szTip[..len].copy_from_slice(&wide[..len]);
@@ -538,23 +592,15 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
-    let uk = TRAY_UK.load(Ordering::Relaxed);
+    let lang = Language::from_u8(TRAY_LANG.load(Ordering::Relaxed));
     let paused = TRAY_PAUSED.load(Ordering::Relaxed);
+    let (open_s, pause_s, clear_s, settings_s, quit_s) = tray_menu_labels(lang, paused);
 
-    let open_lbl = to_wide(if uk { "Відкрити SparkClip" } else { "Open SparkClip" });
-    let pause_lbl = to_wide(match (uk, paused) {
-        (true, true) => "Відновити запис",
-        (true, false) => "Призупинити запис",
-        (false, true) => "Resume recording",
-        (false, false) => "Pause recording",
-    });
-    let clear_lbl = to_wide(if uk {
-        "Очистити незакріплене"
-    } else {
-        "Clear unpinned"
-    });
-    let settings_lbl = to_wide(if uk { "Налаштування" } else { "Settings" });
-    let quit_lbl = to_wide(if uk { "Вийти" } else { "Quit" });
+    let open_lbl = to_wide(open_s);
+    let pause_lbl = to_wide(pause_s);
+    let clear_lbl = to_wide(clear_s);
+    let settings_lbl = to_wide(settings_s);
+    let quit_lbl = to_wide(quit_s);
 
     let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, PCWSTR(open_lbl.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, MENU_PAUSE, PCWSTR(pause_lbl.as_ptr()));
