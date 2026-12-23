@@ -81,7 +81,8 @@ function Extract-CopyrightLines([string]$Text) {
     foreach ($l in $lines) {
         $t = $l.Trim()
         if (($t -cmatch '^(Copyright\s+(\(c\)|©|[0-9]{4})|©\s*[0-9]{4})') -and ($t -notmatch 'notices are retained')) {
-            $hits += $t
+            $t = ($t -replace '\s+(or|and)\s*$', '').TrimEnd(',', ';')
+            if ($t) { $hits += $t }
         }
     }
     return $hits | Select-Object -Unique
@@ -197,6 +198,10 @@ foreach ($p in $zlibPkgs) {
         [void]$sb.AppendLine('```text')
         [void]$sb.AppendLine($licText)
         [void]$sb.AppendLine('```')
+    } else {
+        $auth = if ($p.authors -and $p.authors.Count -gt 0) { $p.authors -join ', ' } else { "The $($p.name) authors" }
+        [void]$sb.AppendLine("- Authors: $auth")
+        [void]$sb.AppendLine("- Licensed under the **Zlib License** (verbatim Zlib license terms reproduced below; the upstream crate tarball omits a standalone ``LICENSE`` file).")
     }
     [void]$sb.AppendLine("")
 }
@@ -219,6 +224,9 @@ if ($rusqlitePkg) {
 }
 
 [void]$sb.AppendLine("### Other MIT-Only Crates & Copyright Holders")
+[void]$sb.AppendLine("")
+[void]$sb.AppendLine("Each crate below is distributed under the MIT License (same permission notice and warranty disclaimer as reproduced above):")
+[void]$sb.AppendLine("")
 foreach ($p in ($mitOnlyPkgs | Where-Object { $_.name -ne 'rusqlite' })) {
     $dir = Split-Path -Parent $p.manifest_path
     $licPath = Find-LicenseFile $dir @('LICENSE', 'LICENSE-MIT', 'LICENSE.txt', 'LICENSE.md')
@@ -236,13 +244,37 @@ foreach ($p in ($mitOnlyPkgs | Where-Object { $_.name -ne 'rusqlite' })) {
 [void]$sb.AppendLine("")
 
 # 8. Apache-2.0 crates and NOTICE files
-[void]$sb.AppendLine("## 8. Apache-2.0 Crates & Bundled NOTICE Files")
+[void]$sb.AppendLine("## 8. Apache-2.0 Crates, License Text & Bundled NOTICE Files")
 $apacheList = ($apacheOnlyPkgs | ForEach-Object { "``$($_.name) $($_.version)``" }) -join ", "
 if ($apacheList) {
     [void]$sb.AppendLine("- Apache-2.0-only crates: $apacheList")
 }
-[void]$sb.AppendLine("- Dual-licensed ``Apache-2.0 OR MIT`` / ``BSD-3-Clause OR Apache-2.0`` crates (including ``resvg``, ``usvg``, ``moxcms``, ``pxfm``, ``windows``, ``image``, ``sha2``, ``serde``, ``serde_json``, ``toml``, ``parley``, ``swash``, ``skrifa``) are used under their respective MIT or Apache-2.0 terms (full Apache-2.0 license text: https://www.apache.org/licenses/LICENSE-2.0).")
+[void]$sb.AppendLine("- Dual-licensed ``Apache-2.0 OR MIT`` / ``BSD-3-Clause OR Apache-2.0`` crates (including ``resvg``, ``usvg``, ``moxcms``, ``pxfm``, ``windows``, ``image``, ``sha2``, ``serde``, ``serde_json``, ``toml``, ``parley``, ``swash``, ``skrifa``) are used under their respective Apache-2.0 or MIT terms.")
 [void]$sb.AppendLine("")
+
+$apacheText = ""
+$apacheCandidates = @()
+$apacheCandidates += $apacheOnlyPkgs
+$apacheCandidates += ($pkgs | Where-Object { $_.license -match 'Apache-2\.0' })
+foreach ($cand in $apacheCandidates) {
+    $dir = Split-Path -Parent $cand.manifest_path
+    $licPath = Find-LicenseFile $dir @('LICENSE-APACHE', 'LICENSE-APACHE.txt', 'LICENSE-APACHE.md', 'LICENSE-2.0.txt', 'LICENSE', 'LICENSE.txt') $false
+    if ($licPath) {
+        $txt = Read-Trimmed $licPath
+        if ($txt -match 'Apache License' -and $txt -match 'Version 2\.0') {
+            $apacheText = $txt
+            break
+        }
+    }
+}
+if ($apacheText) {
+    [void]$sb.AppendLine("### Apache License, Version 2.0 (Full Text)")
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine('```text')
+    [void]$sb.AppendLine($apacheText)
+    [void]$sb.AppendLine('```')
+    [void]$sb.AppendLine("")
+}
 
 $noticeFound = $false
 foreach ($p in $pkgs) {

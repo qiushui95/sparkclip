@@ -308,6 +308,7 @@ export component AppWindow inherits Window {
             if ev.text == Key.Escape {
                 if root.active-overlay != "" {
                     root.active-overlay = "";
+                    root.context-clip-id = "";
                     root.focus-search();
                 } else if root.page != "list" {
                     root.go-back();
@@ -324,6 +325,7 @@ export component AppWindow inherits Window {
             if root.active-overlay != "" {
                 if ev.text == Key.F10 {
                     root.active-overlay = "";
+                    root.context-clip-id = "";
                     return accept;
                 }
                 return reject;
@@ -1393,35 +1395,50 @@ export component AppWindow inherits Window {
                 is-json: root.context-clip-is-json;
                 is-pinned: root.context-clip-pinned;
                 paste(plain) => {
+                    let cid = root.context-clip-id;
                     root.active-overlay = "";
-                    root.context-action(root.context-clip-id, plain ? "paste-plain" : "paste");
+                    root.context-clip-id = "";
+                    root.context-action(cid, plain ? "paste-plain" : "paste");
                 }
                 preview => {
+                    let cid = root.context-clip-id;
                     root.active-overlay = "";
-                    root.context-action(root.context-clip-id, "preview");
+                    root.context-clip-id = "";
+                    root.context-action(cid, "preview");
                 }
                 open-url => {
+                    let cid = root.context-clip-id;
                     root.active-overlay = "";
-                    root.context-action(root.context-clip-id, "open-url");
+                    root.context-clip-id = "";
+                    root.context-action(cid, "open-url");
                 }
                 transform(k) => {
+                    let cid = root.context-clip-id;
                     root.active-overlay = "";
-                    root.context-action(root.context-clip-id, "transform:" + k);
+                    root.context-clip-id = "";
+                    root.context-action(cid, "transform:" + k);
                 }
                 copy => {
+                    let cid = root.context-clip-id;
                     root.active-overlay = "";
-                    root.context-action(root.context-clip-id, "copy");
+                    root.context-clip-id = "";
+                    root.context-action(cid, "copy");
                 }
                 toggle-pin => {
+                    let cid = root.context-clip-id;
                     root.active-overlay = "";
-                    root.context-action(root.context-clip-id, "toggle-pin");
+                    root.context-clip-id = "";
+                    root.context-action(cid, "toggle-pin");
                 }
                 delete-item => {
+                    let cid = root.context-clip-id;
                     root.active-overlay = "";
-                    root.context-action(root.context-clip-id, "delete");
+                    root.context-clip-id = "";
+                    root.context-action(cid, "delete");
                 }
                 dismiss => {
                     root.active-overlay = "";
+                    root.context-clip-id = "";
                     root.focus-search();
                 }
             }

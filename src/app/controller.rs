@@ -153,6 +153,7 @@ pub struct Controller {
     pub preview_item: Option<ClipRecord>,
 
     pub pending_undo: Option<ClipRecord>,
+    pub pending_paste_error: Option<(String, Instant)>,
     pub thumb_cache: LruThumbCache,
     pub latest_release: Option<ReleaseInfo>,
     pub draft_limit: Option<usize>,
@@ -207,6 +208,7 @@ impl Controller {
             picker_group_offsets: Vec::new(),
             preview_item: None,
             pending_undo: None,
+            pending_paste_error: None,
             thumb_cache: LruThumbCache::new(64),
             latest_release: None,
             draft_limit: None,
@@ -219,15 +221,59 @@ impl Controller {
         }
     }
 
-    pub fn set_pending_undo(&mut self, rec: Option<ClipRecord>) {
-        self.lifecycle.set_pending_undo(rec.as_ref());
-        self.pending_undo = rec;
+    /// Atomically expires any existing Undo record, deletes `id` from SQLite, and
+    /// registers the deleted record as protected in `ImageLifecycle` inside ONE DB lock
+    /// so no concurrent worker can unlink its PNG in the handoff window (R3-05).
+    pub fn delete_clip_for_undo(&mut self, id: i64) -> Option<ClipRecord> {
+        let prev_undo = self.pending_undo.take();
+        let deleted = if let Ok(d) = self.db.lock() {
+            if let Some(old) = prev_undo {
+                self.lifecycle.set_pending_undo(None);
+                let protected = self.lifecycle.protected_filenames();
+                d.cleanup_image_files_if_unreferenced_with_protected(&old, &protected);
+            }
+            let rec = d.delete_by_id(id).ok().flatten();
+            if let Some(ref r) = rec {
+                self.lifecycle.set_pending_undo(Some(r));
+            }
+            rec
+        } else {
+            self.pending_undo = prev_undo;
+            None
+        };
+        self.pending_undo = deleted.clone();
+        deleted
     }
 
-    pub fn take_pending_undo(&mut self) -> Option<ClipRecord> {
-        let old = self.pending_undo.take();
-        self.lifecycle.set_pending_undo(None);
-        old
+    /// Atomically restores `pending_undo` back into SQLite BEFORE clearing its
+    /// `ImageLifecycle` protection inside ONE DB lock (R3-05).
+    pub fn restore_pending_undo(&mut self) -> Option<i64> {
+        let rec = self.pending_undo.take()?;
+        let restored_id = rec.id;
+        if let Ok(d) = self.db.lock() {
+            let ok = d.restore_record(&rec).is_ok();
+            self.lifecycle.set_pending_undo(None);
+            if ok {
+                return Some(restored_id);
+            }
+        } else {
+            self.pending_undo = Some(rec);
+        }
+        None
+    }
+
+    /// Atomically clears `pending_undo` protection and deletes its PNG files if
+    /// unreferenced by SQLite and other active workers inside ONE DB lock (R3-05).
+    pub fn expire_pending_undo(&mut self) {
+        if let Some(old) = self.pending_undo.take() {
+            if let Ok(d) = self.db.lock() {
+                self.lifecycle.set_pending_undo(None);
+                let protected = self.lifecycle.protected_filenames();
+                d.cleanup_image_files_if_unreferenced_with_protected(&old, &protected);
+            } else {
+                self.lifecycle.set_pending_undo(None);
+            }
+        }
     }
 
     pub fn is_uk(&self) -> bool {
@@ -296,6 +342,9 @@ impl Controller {
 
     /// Atomically persists an explicit user setting via `Config::save_explicit()`.
     /// Never claims success or mutates `self.config` when the disk write fails (R3-01).
+    /// While in Safe Mode, preserves `needs_privacy_confirmation = true` so the user's
+    /// explicit edits (e.g. adding `notepad.exe` to exclusions) persist across restart
+    /// while clipboard capture stays paused until explicit confirmation.
     pub fn commit_config_change(
         &mut self,
         app: &AppWindow,
@@ -304,6 +353,9 @@ impl Controller {
     ) -> bool {
         let mut candidate = self.config.clone();
         mutate(&mut candidate);
+        if Config::is_safe_mode() {
+            candidate.needs_privacy_confirmation = true;
+        }
         if candidate.save_explicit().is_err() {
             self.sync_settings_props_light(app);
             let msg = self
@@ -402,13 +454,6 @@ impl Controller {
         }
     }
 
-    pub fn cleanup_undo_record(&self, rec: &ClipRecord) {
-        if let Ok(d) = self.db.lock() {
-            let protected = self.lifecycle.protected_filenames();
-            d.cleanup_image_files_if_unreferenced_with_protected(rec, &protected);
-        }
-    }
-
     pub fn apply_pending_retention_prune(
         &mut self,
         app: &AppWindow,
@@ -425,6 +470,9 @@ impl Controller {
         }
         if let Some(d) = next_days {
             candidate.retention_days = d;
+        }
+        if Config::is_safe_mode() {
+            candidate.needs_privacy_confirmation = true;
         }
         // Only apply destructive pruning if persisting the new config atomically succeeds!
         if candidate.save_explicit().is_err() {
@@ -466,8 +514,9 @@ impl Controller {
     ) {
         let currently_paused = is_recording_paused();
         if currently_paused && Config::is_safe_mode() {
-            // Confirming Safe Mode explicitly writes config.toml first; refuse to resume if write fails!
-            if self.config.save_explicit().is_err() {
+            // Confirming Safe Mode explicitly clears `needs_privacy_confirmation` and writes
+            // config.toml atomically first; refuse to resume if disk write fails!
+            if self.config.confirm_safe_mode().is_err() {
                 let msg = self
                     .t(
                         "Не вдалося зберегти налаштування",
@@ -960,10 +1009,7 @@ impl Controller {
                     app.set_notice_has_undo(false);
                 }
                 if let Some(rc) = ctrl_weak.upgrade() {
-                    let mut c = rc.borrow_mut();
-                    if let Some(old) = c.take_pending_undo() {
-                        c.cleanup_undo_record(&old);
-                    }
+                    rc.borrow_mut().expire_pending_undo();
                 }
             });
     }
@@ -972,9 +1018,7 @@ impl Controller {
         self.notice_timer.stop();
         app.set_notice_visible(false);
         app.set_notice_has_undo(false);
-        if let Some(old) = self.take_pending_undo() {
-            self.cleanup_undo_record(&old);
-        }
+        self.expire_pending_undo();
     }
 
     pub fn ensure_hwnd(&mut self, _app: &AppWindow) -> isize {
@@ -1027,6 +1071,11 @@ impl Controller {
         }
 
         self.render_current_section(app);
+        if let Some((msg, at)) = self.pending_paste_error.take()
+            && at.elapsed() < Duration::from_secs(30)
+        {
+            self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+        }
         position_and_show_popup(
             self.hwnd,
             440.0,
@@ -1070,6 +1119,7 @@ impl Controller {
     }
 
     pub fn write_clip_to_clipboard(&self, rec: &ClipRecord, plain: bool) -> ClipboardWriteOutcome {
+        self.paste_seq.fetch_add(1, Ordering::SeqCst);
         if plain {
             return write_text(&rec.plain_text());
         }

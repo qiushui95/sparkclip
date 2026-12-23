@@ -18,8 +18,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_NONAME, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -40,6 +40,7 @@ const WM_APP_RELOAD_KEYS: u32 = WM_APP + 5;
 const WM_APP_UPDATE_TRAY: u32 = WM_APP + 6;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 7;
 const WM_APP_QUIT_APP: u32 = WM_APP + 8;
+const WM_APP_TRAY_BALLOON: u32 = WM_APP + 9;
 
 const HOTKEY_ID_MAIN: i32 = 1;
 const HOTKEY_ID_EMOJI: i32 = 2;
@@ -175,6 +176,7 @@ static TRAY_PAUSED: AtomicBool = AtomicBool::new(false);
 static EVENT_TX: OnceLock<mpsc::Sender<ServiceEvent>> = OnceLock::new();
 static CURRENT_KEYS: std::sync::Mutex<(String, String, bool)> =
     std::sync::Mutex::new((String::new(), String::new(), true));
+static PENDING_BALLOON: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static CAPTURE_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -347,6 +349,20 @@ impl ServiceHandle {
         if !hwnd.0.is_null() {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE_TRAY, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// Shows a non-intrusive Windows tray error notification without stealing window focus
+    /// (used when an async background operation such as PNG paste fails while popup is hidden).
+    pub fn show_tray_error(&self, title: &str, message: &str) {
+        if let Ok(mut g) = PENDING_BALLOON.lock() {
+            *g = Some((title.to_string(), message.to_string()));
+        }
+        let hwnd = HWND(self.hwnd as *mut c_void);
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_TRAY_BALLOON, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -664,6 +680,28 @@ unsafe fn modify_tray_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+unsafe fn show_tray_error_balloon(hwnd: HWND, title: &str, message: &str) {
+    let mut nid = make_tray_data(hwnd);
+    nid.uFlags |= NIF_INFO;
+    nid.dwInfoFlags = NIIF_ERROR;
+
+    let wide_title = to_wide(title);
+    let tlen = wide_title.len().min(nid.szInfoTitle.len());
+    nid.szInfoTitle[..tlen].copy_from_slice(&wide_title[..tlen]);
+    if tlen == nid.szInfoTitle.len() && !nid.szInfoTitle.is_empty() {
+        nid.szInfoTitle[tlen - 1] = 0;
+    }
+
+    let wide_msg = to_wide(message);
+    let mlen = wide_msg.len().min(nid.szInfo.len());
+    nid.szInfo[..mlen].copy_from_slice(&wide_msg[..mlen]);
+    if mlen == nid.szInfo.len() && !nid.szInfo.is_empty() {
+        nid.szInfo[mlen - 1] = 0;
+    }
+
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 unsafe fn remove_tray_icon(hwnd: HWND) {
     let nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -759,6 +797,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_UPDATE_TRAY => {
             modify_tray_icon(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_TRAY_BALLOON => {
+            if let Some((title, message)) = PENDING_BALLOON.lock().ok().and_then(|mut g| g.take()) {
+                show_tray_error_balloon(hwnd, &title, &message);
+            }
             LRESULT(0)
         }
         WM_APP_SHUTDOWN => {

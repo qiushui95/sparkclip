@@ -29,6 +29,9 @@
     <Property Id="OPT_STARTMENU" Value="1" Secure="yes" />
     <Property Id="OPT_DESKTOP" Secure="yes" />
 
+    <Property Id="PREV_MSI_INSTALLED">
+      <RegistrySearch Id="RegPrevMsiInstalled" Root="HKCU" Key="Software\SparkClip\Install" Name="MsiInstalled" Type="raw" />
+    </Property>
     <Property Id="PREV_INSTALLDIR">
       <RegistrySearch Id="RegPrevInstallDir" Root="HKCU" Key="Software\SparkClip\Install" Name="InstallDir" Type="raw" />
     </Property>
@@ -48,12 +51,32 @@
       <RegistrySearch Id="RegPrevOptDesktop" Root="HKCU" Key="Software\SparkClip\Install" Name="OptDesktop" Type="raw" />
     </Property>
 
+    <!-- v0.1.3 upgrade fallback searches (before OptionsSaved was written) -->
+    <Property Id="PREV_V013_RUN">
+      <RegistrySearch Id="RegPrevV013Run" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="SparkClip" Type="raw" />
+    </Property>
+    <Property Id="PREV_V013_WINCLIP">
+      <RegistrySearch Id="RegPrevV013WinClip" Root="HKCU" Key="Software\Microsoft\Clipboard" Name="EnableClipboardHistory" Type="raw" />
+    </Property>
+    <Property Id="PREV_V013_STARTMENU">
+      <RegistrySearch Id="RegPrevV013StartMenu" Root="HKCU" Key="Software\SparkClip\Install" Name="StartMenuShortcut" Type="raw" />
+    </Property>
+    <Property Id="PREV_V013_DESKTOP">
+      <RegistrySearch Id="RegPrevV013Desktop" Root="HKCU" Key="Software\SparkClip\Install" Name="DesktopShortcut" Type="raw" />
+    </Property>
+
     <!-- Restore previous install directory & options once (UI sequence if interactive, Execute sequence if silent) -->
-    <SetProperty Id="INSTALLFOLDER" Value="[PREV_INSTALLDIR]" After="AppSearch" Sequence="first" Condition="PREV_INSTALLDIR" />
-    <SetProperty Id="OPT_AUTOSTART" Value="[PREV_OPT_AUTOSTART]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
-    <SetProperty Id="OPT_DISABLE_WINCLIP" Value="[PREV_OPT_DISABLE_WINCLIP]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
-    <SetProperty Id="OPT_STARTMENU" Value="[PREV_OPT_STARTMENU]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
-    <SetProperty Id="OPT_DESKTOP" Value="[PREV_OPT_DESKTOP]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
+    <SetProperty Action="RestorePrevInstallDir" Id="INSTALLFOLDER" Value="[PREV_INSTALLDIR]" After="AppSearch" Sequence="first" Condition="PREV_INSTALLDIR AND NOT INSTALLFOLDER" />
+    <SetProperty Action="RestoreOptAutoStart" Id="OPT_AUTOSTART" Value="[PREV_OPT_AUTOSTART]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
+    <SetProperty Action="RestoreOptDisableWinClip" Id="OPT_DISABLE_WINCLIP" Value="[PREV_OPT_DISABLE_WINCLIP]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
+    <SetProperty Action="RestoreOptStartMenu" Id="OPT_STARTMENU" Value="[PREV_OPT_STARTMENU]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
+    <SetProperty Action="RestoreOptDesktop" Id="OPT_DESKTOP" Value="[PREV_OPT_DESKTOP]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
+
+    <!-- Fallback restoration when upgrading directly from v0.1.3 MSI (which lacked OptionsSaved) -->
+    <SetProperty Action="RestoreV013AutoStartOff" Id="OPT_AUTOSTART" Value="" After="AppSearch" Sequence="first" Condition="PREV_MSI_INSTALLED AND NOT PREV_OPT_SAVED AND NOT PREV_V013_RUN" />
+    <SetProperty Action="RestoreV013WinClipOff" Id="OPT_DISABLE_WINCLIP" Value="" After="AppSearch" Sequence="first" Condition="PREV_MSI_INSTALLED AND NOT PREV_OPT_SAVED AND NOT (PREV_V013_WINCLIP = &quot;#0&quot;)" />
+    <SetProperty Action="RestoreV013StartMenuOff" Id="OPT_STARTMENU" Value="" After="AppSearch" Sequence="first" Condition="PREV_MSI_INSTALLED AND NOT PREV_OPT_SAVED AND NOT PREV_V013_STARTMENU" />
+    <SetProperty Action="RestoreV013DesktopOn" Id="OPT_DESKTOP" Value="1" After="AppSearch" Sequence="first" Condition="PREV_MSI_INSTALLED AND NOT PREV_OPT_SAVED AND PREV_V013_DESKTOP" />
 
     <util:CloseApplication Id="CloseSparkClip"
                            Target="sparkclip.exe"

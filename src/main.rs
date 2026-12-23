@@ -41,10 +41,13 @@ fn main() -> Result<(), slint::PlatformError> {
             .and_then(|exe| install_elevated_task(&exe))
             .is_ok();
         if ok {
-            let mut cfg = Config::load();
-            cfg.elevated_mode = true;
-            cfg.startup = true;
-            let _ = cfg.save_explicit();
+            let loaded = Config::load_checked();
+            if !loaded.corrupted {
+                let mut cfg = loaded.config;
+                cfg.elevated_mode = true;
+                cfg.startup = true;
+                let _ = cfg.save_explicit();
+            }
         }
         if !relaunch_arg {
             std::process::exit(if ok { 0 } else { 1 });
@@ -54,12 +57,15 @@ fn main() -> Result<(), slint::PlatformError> {
     } else if remove_elevated_arg {
         let ok = remove_elevated_task().is_ok();
         if ok {
-            let mut cfg = Config::load();
-            cfg.elevated_mode = false;
-            if cfg.startup {
-                let _ = set_autostart(true);
+            let loaded = Config::load_checked();
+            if !loaded.corrupted {
+                let mut cfg = loaded.config;
+                cfg.elevated_mode = false;
+                if cfg.startup {
+                    let _ = set_autostart(true);
+                }
+                let _ = cfg.save_explicit();
             }
-            let _ = cfg.save_explicit();
         }
         std::process::exit(if ok { 0 } else { 1 });
     }

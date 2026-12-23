@@ -63,11 +63,20 @@ fn should_drop_for_boundary(boundary: Option<u32>, current_seq: u32) -> bool {
     forward_delta == 0 || forward_delta >= 0x8000_0000
 }
 
+/// Advances `current` monotonically to `candidate` in wrap-safe `u32` modular space,
+/// never regressing a newer boundary back to an older sequence number.
+fn advance_boundary(current: Option<u32>, candidate: u32) -> Option<u32> {
+    match current {
+        Some(prev) if should_drop_for_boundary(Some(prev), candidate) => Some(prev),
+        _ => Some(candidate),
+    }
+}
+
 /// Records the current clipboard sequence as a capture boundary (used on Clear and Resume).
 /// Any `WM_CLIPBOARDUPDATE` whose clipboard snapshot has `seq <= boundary` is ignored.
 pub fn mark_capture_boundary(seq: u32) {
     let mut guard = BOUNDARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(seq);
+    *guard = advance_boundary(*guard, seq);
 }
 
 /// Checks if `cur_seq` is blocked by the Clear/Resume boundary. Once a genuinely newer
@@ -548,5 +557,12 @@ mod tests {
         assert!(should_drop_for_boundary(Some(u32::MAX), u32::MAX - 1));
         assert!(!should_drop_for_boundary(Some(u32::MAX), 0));
         assert!(!should_drop_for_boundary(Some(u32::MAX), 1));
+
+        // Boundary advances monotonically and never regresses on out-of-order snapshots
+        assert_eq!(advance_boundary(None, 100), Some(100));
+        assert_eq!(advance_boundary(Some(100), 101), Some(101));
+        assert_eq!(advance_boundary(Some(101), 100), Some(101));
+        assert_eq!(advance_boundary(Some(u32::MAX), 0), Some(0));
+        assert_eq!(advance_boundary(Some(0), u32::MAX), Some(0));
     }
 }

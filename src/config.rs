@@ -159,6 +159,10 @@ pub struct Config {
     pub check_updates: bool,
     pub skipped_version: String,
     pub last_update_check: i64,
+    /// Persisted ONLY while a corrupted/missing config is awaiting explicit user confirmation.
+    /// Skipped during normal serialization so standard `config.toml` files remain clean.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_privacy_confirmation: bool,
 }
 
 impl Default for Config {
@@ -198,6 +202,7 @@ impl Default for Config {
             check_updates: true,
             skipped_version: String::new(),
             last_update_check: 0,
+            needs_privacy_confirmation: false,
         }
     }
 }
@@ -271,6 +276,7 @@ impl Config {
         Self {
             history_limit: 1000,
             retention_days: 0,
+            needs_privacy_confirmation: true,
             ..Self::default()
         }
     }
@@ -325,9 +331,10 @@ impl Config {
                             // Hydrate minimal Inno Setup bootstrap config to full schema on disk
                             let _ = cfg.save_to(path);
                         }
+                        let still_safe_mode = cfg.needs_privacy_confirmation;
                         ConfigLoadResult {
                             config: cfg,
-                            corrupted: false,
+                            corrupted: still_safe_mode,
                         }
                     }
                     Err(_) => {
@@ -372,10 +379,6 @@ impl Config {
         CONFIG_SAFE_MODE.load(Ordering::SeqCst)
     }
 
-    pub fn load() -> Self {
-        Self::load_checked().config
-    }
-
     /// Writes configuration strictly atomically via temp file + sync + rename.
     /// Never falls back to in-place truncation, so an interrupted write preserves the prior file.
     pub fn save_to(&self, target: &std::path::Path) -> std::io::Result<()> {
@@ -407,14 +410,33 @@ impl Config {
         Ok(true)
     }
 
-    /// Explicitly persists user-confirmed settings atomically and exits safe mode ONLY if
-    /// the write succeeds. Never returns `Ok(())` without writing to disk.
+    /// Explicitly persists user settings atomically to disk.
+    /// Never returns `Ok(())` without writing to disk.
+    /// If `self.needs_privacy_confirmation` is true (still awaiting explicit Safe Mode
+    /// confirmation), keeps `CONFIG_SAFE_MODE = true` so capture remains paused and pruning
+    /// stays blocked even across restarts while preserving the user's explicit edits (R3-01).
     pub fn save_explicit(&self) -> std::io::Result<()> {
         self.save_explicit_to(&Self::config_path())
     }
 
     pub fn save_explicit_to(&self, target: &std::path::Path) -> std::io::Result<()> {
         self.save_to(target)?;
+        CONFIG_SAFE_MODE.store(self.needs_privacy_confirmation, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Explicitly confirms privacy & retention settings in Safe Mode, clears
+    /// `needs_privacy_confirmation`, writes atomically, and exits Safe Mode ONLY if
+    /// the write succeeds.
+    pub fn confirm_safe_mode(&mut self) -> std::io::Result<()> {
+        self.confirm_safe_mode_to(&Self::config_path())
+    }
+
+    pub fn confirm_safe_mode_to(&mut self, target: &std::path::Path) -> std::io::Result<()> {
+        let mut candidate = self.clone();
+        candidate.needs_privacy_confirmation = false;
+        candidate.save_to(target)?;
+        self.needs_privacy_confirmation = false;
         CONFIG_SAFE_MODE.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -435,9 +457,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static SAFE_MODE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct SafeModeResetGuard(bool);
+    impl Drop for SafeModeResetGuard {
+        fn drop(&mut self) {
+            CONFIG_SAFE_MODE.store(self.0, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn load_checked_detects_corrupt_empty_truncated_and_missing_with_db_and_accepts_inno() {
+        let _lock = SAFE_MODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = SafeModeResetGuard(CONFIG_SAFE_MODE.load(Ordering::SeqCst));
+
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
         let fake_db = dir.path().join("history.db");
@@ -446,6 +481,7 @@ mod tests {
         fs::write(&cfg_path, "history_limit = \"not_a_number\"\n").unwrap();
         let res = Config::load_checked_from(&cfg_path, None);
         assert!(res.corrupted);
+        assert!(res.config.needs_privacy_confirmation);
         assert_eq!(res.config.history_limit, 1000);
         assert_eq!(res.config.retention_days, 0);
         assert!(cfg_path.with_extension("toml.corrupt").exists());
@@ -476,11 +512,13 @@ mod tests {
         fs::write(&cfg_path, "lang = \"uk\"\r\nstartup = true\r\n").unwrap();
         let res_inno = Config::load_checked_from(&cfg_path, Some(&fake_db));
         assert!(!res_inno.corrupted, "Minimal Inno Setup config must remain compatible");
+        assert!(!res_inno.config.needs_privacy_confirmation);
         assert_eq!(res_inno.config.lang, Language::Uk);
         assert!(res_inno.config.startup);
-        // After hydration, full safety keys are now on disk
+        // After hydration, full safety keys are now on disk and needs_privacy_confirmation is omitted
         let hydrated = fs::read_to_string(&cfg_path).unwrap();
         assert!(hydrated.contains("excluded_apps"));
+        assert!(!hydrated.contains("needs_privacy_confirmation"));
 
         // 6. Missing config when history.db already exists -> flagged corrupted (safe mode)
         let _ = fs::remove_file(&cfg_path);
@@ -492,18 +530,38 @@ mod tests {
             "Must not overwrite missing config when DB already exists"
         );
 
-        // 7. Atomic save_explicit_to + load_checked_from round-trip
+        // 7. Editing settings in Safe Mode (e.g. adding notepad.exe or changing lang) persists
+        //    to disk across restart WITHOUT silently exiting Safe Mode until explicit confirm (R3-01).
         CONFIG_SAFE_MODE.store(true, Ordering::SeqCst);
-        let mut cfg = Config {
-            history_limit: 250,
-            retention_days: 90,
-            ..Config::default()
-        };
+        let mut cfg = Config::safe_mode_defaults();
+        cfg.lang = Language::Uk;
         cfg.excluded_apps.push("notepad.exe".into());
         cfg.save_explicit_to(&cfg_path).unwrap();
-        assert!(!Config::is_safe_mode(), "save_explicit_to must exit Safe Mode on Ok");
+        assert!(
+            Config::is_safe_mode(),
+            "Explicit edit before Confirm must keep Safe Mode active"
+        );
+
+        let restarted = Config::load_checked_from(&cfg_path, Some(&fake_db));
+        assert!(
+            restarted.corrupted,
+            "Restart before Confirm must stay in Safe Mode (capture paused)"
+        );
+        assert_eq!(restarted.config.lang, Language::Uk);
+        assert!(
+            restarted.config.excluded_apps.iter().any(|e| e == "notepad.exe"),
+            "User-added excluded app must persist across restart in Safe Mode"
+        );
+
+        // 8. Explicit Safe Mode confirmation clears flag, persists cleanly, and exits Safe Mode
+        let mut confirmed = restarted.config;
+        confirmed.history_limit = 250;
+        confirmed.retention_days = 90;
+        confirmed.confirm_safe_mode_to(&cfg_path).unwrap();
+        assert!(!Config::is_safe_mode(), "confirm_safe_mode_to must exit Safe Mode on Ok");
         let loaded = Config::load_checked_from(&cfg_path, Some(&fake_db));
         assert!(!loaded.corrupted);
+        assert!(!loaded.config.needs_privacy_confirmation);
         assert_eq!(loaded.config.history_limit, 250);
         assert_eq!(loaded.config.retention_days, 90);
         assert!(loaded.config.excluded_apps.iter().any(|e| e == "notepad.exe"));

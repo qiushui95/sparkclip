@@ -151,7 +151,14 @@ fn register_window_and_section_callbacks(
                     if let Some((uk, en)) = drained.into_iter().last() {
                         let mut c = ctrl.borrow_mut();
                         let msg = c.t(&uk, &en).to_string();
-                        c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                        if c.popup_visible {
+                            c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                        } else {
+                            // Popup is already hidden after async PNG paste: show non-intrusive
+                            // Windows tray error notification AND queue toast for next reopen.
+                            c.service.show_tray_error("SparkClip", &msg);
+                            c.pending_paste_error = Some((msg, std::time::Instant::now()));
+                        }
                     }
                     return;
                 }
@@ -529,6 +536,8 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
             let ok = if c.is_picker() {
+                c.paste_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 c.shown_glyphs
                     .get(c.view().selected_index)
                     .map(|e| write_text(e.glyph.glyph).is_written())
@@ -566,12 +575,14 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
                 c.shown_clips.get(idx.max(0) as usize).map(|r| r.id)
             };
             let Some(id) = id_opt else { return };
-            let pinned_now = c
+            let Some(pinned_now) = c
                 .db
                 .lock()
                 .ok()
                 .and_then(|d| d.toggle_pin(id).ok())
-                .unwrap_or(false);
+            else {
+                return;
+            };
             c.reload_from_db();
             if app.get_page().as_str() == "preview" {
                 if let Some(ref mut p) = c.preview_item {
@@ -606,17 +617,7 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
                 c.shown_clips.get(idx.max(0) as usize).map(|r| r.id)
             };
             let Some(id) = id_opt else { return };
-            if let Some(old) = c.take_pending_undo() {
-                c.cleanup_undo_record(&old);
-            }
-            let deleted = c
-                .db
-                .lock()
-                .ok()
-                .and_then(|d| d.delete_by_id(id).ok())
-                .flatten();
-            if let Some(rec) = deleted {
-                c.set_pending_undo(Some(rec));
+            if c.delete_clip_for_undo(id).is_some() {
                 c.reload_from_db();
                 if app.get_page().as_str() == "preview" {
                     c.preview_item = None;
@@ -637,11 +638,7 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
         app.on_undo_delete(move || {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
-            if let Some(rec) = c.take_pending_undo() {
-                let restored_id = rec.id;
-                if let Ok(d) = c.db.lock() {
-                    let _ = d.restore_record(&rec);
-                }
+            if let Some(restored_id) = c.restore_pending_undo() {
                 c.notice_timer.stop();
                 app.set_notice_visible(false);
                 app.set_notice_has_undo(false);
@@ -757,8 +754,10 @@ fn register_preview_editor_and_tools_callbacks(
         let weak = app.as_weak();
         app.on_copy_edited(move |text| {
             let Some(app) = weak.upgrade() else { return };
-            let ok = write_text(text.as_str()).is_written();
             let mut c = ctrl.borrow_mut();
+            c.paste_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ok = write_text(text.as_str()).is_written();
             let msg = if ok {
                 c.t("Скопійовано", "Copied").to_string()
             } else {
@@ -978,10 +977,12 @@ fn register_preview_editor_and_tools_callbacks(
                 ctrl.borrow_mut()
                     .paste_text_and_hide(&app, &transformed, &ctrl);
             } else {
+                let mut c = ctrl.borrow_mut();
+                c.paste_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let copied = write_text(&transformed).is_written();
                 app.set_editor_text(transformed.into());
                 app.set_page("editor".into());
-                let mut c = ctrl.borrow_mut();
                 let msg = if copied {
                     c.t("Перетворено й скопійовано", "Transformed and copied")
                 } else {
@@ -1043,12 +1044,9 @@ fn register_context_menu_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller
             c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
         } else if act == "toggle-pin" {
             let mut c = ctrl.borrow_mut();
-            let pinned_now = c
-                .db
-                .lock()
-                .ok()
-                .and_then(|d| d.toggle_pin(id).ok())
-                .unwrap_or(false);
+            let Some(pinned_now) = c.db.lock().ok().and_then(|d| d.toggle_pin(id).ok()) else {
+                return;
+            };
             c.reload_from_db();
             c.render_current_section(&app);
             let msg = if pinned_now {
@@ -1060,17 +1058,7 @@ fn register_context_menu_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller
             app.invoke_focus_search();
         } else if act == "delete" {
             let mut c = ctrl.borrow_mut();
-            if let Some(old) = c.take_pending_undo() {
-                c.cleanup_undo_record(&old);
-            }
-            let deleted = c
-                .db
-                .lock()
-                .ok()
-                .and_then(|d| d.delete_by_id(id).ok())
-                .flatten();
-            if let Some(rec) = deleted {
-                c.set_pending_undo(Some(rec));
+            if c.delete_clip_for_undo(id).is_some() {
                 c.reload_from_db();
                 c.render_current_section(&app);
                 let msg = c.t("Запис видалено", "Item deleted").to_string();

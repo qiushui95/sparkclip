@@ -57,58 +57,78 @@ fn spawn_image_worker(
                 // Hash ONCE and register both paths with ImageLifecycle BEFORE writing to disk (R3-05).
                 let hash_hex = compute_image_hash(&rgba);
                 let (full_path, thumb_path) = image_paths_for_hash(&images_dir, &hash_hex);
+                let full_str = full_path.to_string_lossy().to_string();
+                let thumb_str = thumb_path.to_string_lossy().to_string();
                 let guard = lifecycle.begin_in_flight(&full_path, &thumb_path);
 
-                let inserted = if let Ok(saved) =
-                    save_rgba_image_with_hash(&rgba, &images_dir, hash_hex)
-                {
-                    let full_str = saved.full_path.to_string_lossy().to_string();
-                    let thumb_str = saved.thumb_path.to_string_lossy().to_string();
-                    if let Ok(d) = db.lock() {
-                        // Read retention/safe-mode policy atomically INSIDE the DB lock (R3-02).
-                        let ret = policy.retention_snapshot();
-                        let cancelled = !ret.capture_allowed
-                            || is_recording_paused()
-                            || current_capture_epoch() != job.job_epoch
-                            || current_history_gen() != job.job_gen;
-                        if cancelled {
+                let inserted = match save_rgba_image_with_hash(&rgba, &images_dir, hash_hex) {
+                    Ok(saved) => {
+                        if let Ok(d) = db.lock() {
+                            // Read retention/safe-mode policy atomically INSIDE the DB lock (R3-02).
+                            let ret = policy.retention_snapshot();
+                            let cancelled = !ret.capture_allowed
+                                || is_recording_paused()
+                                || current_capture_epoch() != job.job_epoch
+                                || current_history_gen() != job.job_gen;
+                            if cancelled {
+                                let remaining_protected = guard.release_and_snapshot_protected();
+                                d.delete_image_pair_if_unreferenced(
+                                    Some(&full_str),
+                                    Some(&thumb_str),
+                                    &remaining_protected,
+                                );
+                                false
+                            } else {
+                                let ok = d
+                                    .insert_image(
+                                        &saved.content_hash,
+                                        &saved.full_path,
+                                        &saved.thumb_path,
+                                        saved.width,
+                                        saved.height,
+                                        saved.byte_size,
+                                        &job.source_app,
+                                    )
+                                    .is_ok();
+                                let remaining_protected = guard.release_and_snapshot_protected();
+                                if !ok {
+                                    // DB insert failed: clean up newly written unreferenced files immediately.
+                                    d.delete_image_pair_if_unreferenced(
+                                        Some(&full_str),
+                                        Some(&thumb_str),
+                                        &remaining_protected,
+                                    );
+                                    false
+                                } else {
+                                    if ret.pruning_allowed {
+                                        let _ = d.prune_with_protected(
+                                            ret.history_limit,
+                                            ret.retention_days,
+                                            &remaining_protected,
+                                        );
+                                    }
+                                    true
+                                }
+                            }
+                        } else {
+                            drop(guard);
+                            false
+                        }
+                    }
+                    Err(_) => {
+                        // Partial write (e.g. full PNG saved, thumb failed): remove unreferenced files safely.
+                        if let Ok(d) = db.lock() {
                             let remaining_protected = guard.release_and_snapshot_protected();
                             d.delete_image_pair_if_unreferenced(
                                 Some(&full_str),
                                 Some(&thumb_str),
                                 &remaining_protected,
                             );
-                            false
                         } else {
-                            let ok = d
-                                .insert_image(
-                                    &saved.content_hash,
-                                    &saved.full_path,
-                                    &saved.thumb_path,
-                                    saved.width,
-                                    saved.height,
-                                    saved.byte_size,
-                                    &job.source_app,
-                                )
-                                .is_ok();
-                            if ok && ret.pruning_allowed {
-                                let protected = lifecycle.protected_filenames();
-                                let _ = d.prune_with_protected(
-                                    ret.history_limit,
-                                    ret.retention_days,
-                                    &protected,
-                                );
-                            }
                             drop(guard);
-                            ok
                         }
-                    } else {
-                        drop(guard);
                         false
                     }
-                } else {
-                    drop(guard);
-                    false
                 };
 
                 if inserted {

@@ -266,14 +266,29 @@ impl Database {
             })
             .collect();
         let files_list = names.join("\n");
+        let search_norm = if joined.chars().nth(512).is_some() {
+            crate::search::fuzzy::normalize(&joined)
+        } else {
+            String::new()
+        };
 
         self.conn.execute(
-            "INSERT INTO clips (content_hash, kind, text_content, source_app, byte_size, file_dir, files_list, created_at, updated_at)
-             VALUES (?1, 'file', ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+            "INSERT INTO clips (content_hash, kind, text_content, source_app, byte_size, file_dir, files_list, search_norm, created_at, updated_at)
+             VALUES (?1, 'file', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
              ON CONFLICT(content_hash) DO UPDATE SET
                 updated_at = excluded.updated_at,
+                search_norm = excluded.search_norm,
                 source_app = CASE WHEN excluded.source_app != '' THEN excluded.source_app ELSE clips.source_app END",
-            params![hash, joined, source_app, joined.len() as i64, dir, files_list, now],
+            params![
+                hash,
+                joined,
+                source_app,
+                joined.len() as i64,
+                dir,
+                files_list,
+                search_norm,
+                now
+            ],
         )?;
 
         self.conn.query_row(
@@ -1045,6 +1060,16 @@ mod tests {
         let rec = db.get_by_id(id).unwrap().expect("record");
         assert_eq!(rec.full_file_paths(), orig);
         assert_eq!(rec.plain_text(), orig.join("\n"));
+
+        // Long multi-file list (>512 chars) populates search_norm immediately (no pending backfill)
+        let mut many: Vec<String> = (0..30)
+            .map(|i| format!(r"C:\Users\Developer\Documents\Project_{i}\sub_folder\file_{i}.txt"))
+            .collect();
+        many.push(r"D:\Archive\ПОЛУМ’Я_TAIL_FILE.pdf".to_string());
+        let id_many = db.insert_files(&many, "Explorer").unwrap();
+        assert!(!db.has_pending_search_norm_backfill().unwrap());
+        let hits = db.search_deep_ids("полум'я_tail_file").unwrap();
+        assert!(hits.contains(&id_many));
     }
 
     #[test]
