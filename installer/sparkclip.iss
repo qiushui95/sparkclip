@@ -100,13 +100,13 @@ var
 begin
   if (CurStep = ssInstall) and WizardIsTaskSelected('disablewinclip') then
   begin
-    { Record whether Windows Win+V was originally enabled before SparkClip changed it }
+    { 3-state tracking: 0 = was disabled, 1 = was enabled, 2 = registry value did not exist }
     if not RegValueExists(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory') then
     begin
       if RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\Microsoft\Clipboard', 'EnableClipboardHistory', PrevClipVal) then
         RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory', PrevClipVal)
       else
-        RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory', 1);
+        RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory', 2);
     end;
     RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'DisabledWinClip', 1);
   end;
@@ -138,17 +138,25 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Msg: string;
   ResultCode: Integer;
-  DisabledByUs, PrevClipVal: Cardinal;
+  DisabledByUs, PrevClipVal, CurClipVal: Cardinal;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     { Remove optional elevated Task Scheduler task if the user enabled it }
     Exec('schtasks.exe', '/Delete /TN "SparkClipElevated" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    { Restore built-in Windows clipboard history ONLY if SparkClip disabled it and it was previously enabled }
+    { Restore prior Windows clipboard history state ONLY if SparkClip disabled it and it is still 0 }
     if RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'DisabledWinClip', DisabledByUs) and (DisabledByUs = 1) then
     begin
-      if (not RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory', PrevClipVal)) or (PrevClipVal <> 0) then
-        RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\Microsoft\Clipboard', 'EnableClipboardHistory', 1);
+      if RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\Microsoft\Clipboard', 'EnableClipboardHistory', CurClipVal) and (CurClipVal = 0) then
+      begin
+        if RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory', PrevClipVal) then
+        begin
+          if PrevClipVal = 1 then
+            RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\Microsoft\Clipboard', 'EnableClipboardHistory', 1)
+          else if PrevClipVal = 2 then
+            RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Clipboard', 'EnableClipboardHistory');
+        end;
+      end;
     end;
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'DisabledWinClip');
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory');

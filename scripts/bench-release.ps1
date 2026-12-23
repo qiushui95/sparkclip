@@ -50,9 +50,9 @@ try {
     $ErrorActionPreference = 'Continue'
     try {
         if ($CargoRunner -and (Test-Path $CargoRunner)) {
-            $testOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $CargoRunner test --release stress_1000_items_regression 2>&1
+            $testOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $CargoRunner test --release --locked stress_1000_items_regression 2>&1
         } else {
-            $testOut = & cargo test --release stress_1000_items_regression -- --nocapture 2>&1
+            $testOut = & cargo test --release --locked stress_1000_items_regression -- --nocapture 2>&1
         }
         $testExit = $LASTEXITCODE
     } finally {

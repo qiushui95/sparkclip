@@ -12,7 +12,6 @@ Ultra-fast clipboard history, pinned snippets, offline image OCR, smart text tra
 [![Idle RAM](https://img.shields.io/badge/Idle%20RAM-4--6%20MB-79DBC2?style=flat-square)](docs/assets/ram-benchmark.svg)
 [![Idle CPU](https://img.shields.io/badge/Idle%20CPU-0.00%25-87C6FF?style=flat-square)](#why-sparkclip)
 [![License: MIT](https://img.shields.io/badge/License-MIT-BAABFF?style=flat-square)](LICENSE)
-[![Built with Slint](https://img.shields.io/badge/Built%20with-Slint-2379F4?style=flat-square)](https://slint.dev/)
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/sparkclip/)
 
 [**Download Installer (Win11 x64)**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Portable EXE / ZIP**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Changelog**](CHANGELOG.md) · [**Keyboard Shortcuts**](#keyboard-shortcuts)
@@ -116,6 +115,16 @@ The standalone executable (importing Windows system DLLs only) is built at `targ
 
 ## Credits & License
 
-- Built with [**Slint**](https://slint.dev/) UI toolkit (Royalty-free 2.0 attribution).
-- Country flag SVGs from [**flag-icons**](https://github.com/lipis/flag-icons) (MIT) — see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- Built with [**Slint**](https://slint.dev/) UI toolkit ([Slint Royalty-free License 2.0](https://slint.dev/legal/royalty-free)).
+- Country flag SVGs from [**flag-icons**](https://github.com/lipis/flag-icons) (MIT) — see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for all bundled third-party licenses.
 - **SparkClip** source code is licensed under the [**MIT License**](./LICENSE).
+
+<p>
+  <a href="https://slint.dev/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg">
+      <img alt="Made with Slint" src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg" height="44">
+    </picture>
+  </a>
+</p>
