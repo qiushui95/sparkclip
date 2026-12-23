@@ -14,7 +14,7 @@ Ultra-fast clipboard history, pinned snippets, offline image OCR, smart text tra
 [![License: MIT](https://img.shields.io/badge/License-MIT-BAABFF?style=flat-square)](LICENSE)
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/sparkclip/)
 
-[**Download Installer (Win11 x64)**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Portable EXE / ZIP**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Changelog**](CHANGELOG.md) · [**Roadmap**](docs/ROADMAP.md) · [**Keyboard Shortcuts**](#keyboard-shortcuts)
+[**Download Installer (Win11 x64)**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Portable EXE / ZIP**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Changelog**](CHANGELOG.md) · [**Keyboard Shortcuts**](#keyboard-shortcuts)
 
 </div>
 

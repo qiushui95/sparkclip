@@ -20,6 +20,9 @@ Cargo.lock
 .env
 .env.*
 
+# Local draft notes
+docs/ROADMAP.md
+
 # Editor & OS files
 .vscode/
 .idea/
