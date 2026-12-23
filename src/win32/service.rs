@@ -18,8 +18,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_NONAME, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -50,10 +50,11 @@ const MENU_PAUSE: usize = 1002;
 const MENU_CLEAR: usize = 1003;
 const MENU_SETTINGS: usize = 1004;
 const MENU_QUIT: usize = 1005;
+const MENU_RESUME: usize = 1006;
 
 #[derive(Debug, Clone)]
 pub enum ServiceEvent {
-    ClipboardChanged(u64, u64), // (capture_epoch, history_gen)
+    ClipboardChanged(u64, u64, u64), // (capture_epoch, history_gen, privacy_gen)
     OpenClipboard,
     OpenEmoji,
     PausedChanged(bool),
@@ -176,11 +177,13 @@ static TRAY_PAUSED: AtomicBool = AtomicBool::new(false);
 static EVENT_TX: OnceLock<mpsc::Sender<ServiceEvent>> = OnceLock::new();
 static CURRENT_KEYS: std::sync::Mutex<(String, String, bool)> =
     std::sync::Mutex::new((String::new(), String::new(), true));
-static PENDING_BALLOON: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+static PENDING_BALLOON: std::sync::Mutex<Option<(String, String, bool)>> =
+    std::sync::Mutex::new(None);
 
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static CAPTURE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static HISTORY_GEN: AtomicU64 = AtomicU64::new(0);
+static PRIVACY_GEN: AtomicU64 = AtomicU64::new(0);
 static HOOK_MAIN_HELD: AtomicBool = AtomicBool::new(false);
 static HOOK_EMOJI_CUSTOM_HELD: AtomicBool = AtomicBool::new(false);
 static HOOK_WIN_DOT_HELD: AtomicBool = AtomicBool::new(false);
@@ -211,8 +214,18 @@ pub fn bump_history_gen() -> u64 {
     HISTORY_GEN.fetch_add(1, Ordering::SeqCst) + 1
 }
 
+pub fn current_privacy_gen() -> u64 {
+    PRIVACY_GEN.load(Ordering::SeqCst)
+}
+
+pub fn bump_privacy_gen() -> u64 {
+    PRIVACY_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 static PAUSE_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Sets recording pause state explicitly (idempotent; avoids blind toggle races between
+/// tray and UI — R4-05).
 pub fn set_recording_paused(paused: bool) -> bool {
     let _guard = PAUSE_MUTATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = TRAY_PAUSED.load(Ordering::SeqCst);
@@ -227,18 +240,6 @@ pub fn set_recording_paused(paused: bool) -> bool {
         CAPTURE_EPOCH.fetch_add(1, Ordering::SeqCst);
     }
     paused
-}
-
-pub fn toggle_recording_paused() -> bool {
-    let _guard = PAUSE_MUTATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let next = !TRAY_PAUSED.load(Ordering::SeqCst);
-    if !next {
-        let seq = crate::win32::clipboard::current_clipboard_seq();
-        crate::win32::clipboard::mark_capture_boundary(seq);
-    }
-    TRAY_PAUSED.store(next, Ordering::SeqCst);
-    CAPTURE_EPOCH.fetch_add(1, Ordering::SeqCst);
-    next
 }
 
 pub struct SingleInstanceGuard {
@@ -353,11 +354,12 @@ impl ServiceHandle {
         }
     }
 
-    /// Shows a non-intrusive Windows tray error notification without stealing window focus
-    /// (used when an async background operation such as PNG paste fails while popup is hidden).
-    pub fn show_tray_error(&self, title: &str, message: &str) {
+    /// Shows a non-intrusive Windows tray notification without stealing window focus
+    /// (used when an async background operation such as PNG paste or Ctrl+V injection
+    /// fails while the popup is hidden).
+    pub fn show_tray_notice(&self, title: &str, message: &str, is_error: bool) {
         if let Ok(mut g) = PENDING_BALLOON.lock() {
-            *g = Some((title.to_string(), message.to_string()));
+            *g = Some((title.to_string(), message.to_string(), is_error));
         }
         let hwnd = HWND(self.hwnd as *mut c_void);
         if !hwnd.0.is_null() {
@@ -680,10 +682,10 @@ unsafe fn modify_tray_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-unsafe fn show_tray_error_balloon(hwnd: HWND, title: &str, message: &str) {
+unsafe fn show_tray_balloon(hwnd: HWND, title: &str, message: &str, is_error: bool) {
     let mut nid = make_tray_data(hwnd);
     nid.uFlags |= NIF_INFO;
-    nid.dwInfoFlags = NIIF_ERROR;
+    nid.dwInfoFlags = if is_error { NIIF_ERROR } else { NIIF_INFO };
 
     let wide_title = to_wide(title);
     let tlen = wide_title.len().min(nid.szInfoTitle.len());
@@ -733,7 +735,8 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let quit_lbl = to_wide(if uk { "Вийти" } else { "Quit" });
 
     let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, PCWSTR(open_lbl.as_ptr()));
-    let _ = AppendMenuW(menu, MF_STRING, MENU_PAUSE, PCWSTR(pause_lbl.as_ptr()));
+    let pause_cmd = if paused { MENU_RESUME } else { MENU_PAUSE };
+    let _ = AppendMenuW(menu, MF_STRING, pause_cmd, PCWSTR(pause_lbl.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAR, PCWSTR(clear_lbl.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, PCWSTR(settings_lbl.as_ptr()));
@@ -775,7 +778,8 @@ unsafe extern "system" fn wnd_proc(
             {
                 let epoch = CAPTURE_EPOCH.load(Ordering::SeqCst);
                 let hgen = HISTORY_GEN.load(Ordering::SeqCst);
-                emit(ServiceEvent::ClipboardChanged(epoch, hgen));
+                let pgen = PRIVACY_GEN.load(Ordering::SeqCst);
+                emit(ServiceEvent::ClipboardChanged(epoch, hgen, pgen));
             }
             LRESULT(0)
         }
@@ -800,8 +804,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_TRAY_BALLOON => {
-            if let Some((title, message)) = PENDING_BALLOON.lock().ok().and_then(|mut g| g.take()) {
-                show_tray_error_balloon(hwnd, &title, &message);
+            if let Some((title, message, is_error)) =
+                PENDING_BALLOON.lock().ok().and_then(|mut g| g.take())
+            {
+                show_tray_balloon(hwnd, &title, &message, is_error);
             }
             LRESULT(0)
         }
@@ -826,12 +832,18 @@ unsafe extern "system" fn wnd_proc(
             match wparam.0 & 0xFFFF {
                 MENU_OPEN => emit(ServiceEvent::OpenClipboard),
                 MENU_PAUSE => {
-                    if is_recording_paused() && crate::config::Config::is_safe_mode() {
+                    // Explicit Pause (idempotent): never resumes if already paused (R4-05).
+                    let next = set_recording_paused(true);
+                    modify_tray_icon(hwnd);
+                    emit(ServiceEvent::PausedChanged(next));
+                }
+                MENU_RESUME => {
+                    if crate::config::Config::is_safe_mode() {
                         // Do not silently unpause capture in corrupted-config Safe Mode:
                         // open the UI so the user can review/confirm privacy settings first.
                         emit(ServiceEvent::OpenClipboard);
                     } else {
-                        let next = toggle_recording_paused();
+                        let next = set_recording_paused(false);
                         modify_tray_icon(hwnd);
                         emit(ServiceEvent::PausedChanged(next));
                     }
@@ -888,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn pause_toggle_advances_capture_epoch_and_tray_lang_preserves_pause() {
+    fn explicit_pause_is_idempotent_and_privacy_gen_advances() {
         set_recording_paused(false);
         let e0 = current_capture_epoch();
         set_recording_paused(true);
@@ -896,12 +908,24 @@ mod tests {
         assert!(e1 > e0);
         assert!(is_recording_paused());
 
+        // Calling Pause again when already paused (e.g. tray paused while UI showed "Pause")
+        // MUST stay paused and NOT accidentally toggle back to unpaused (R4-05).
+        assert!(set_recording_paused(true));
+        assert!(is_recording_paused());
+        assert_eq!(current_capture_epoch(), e1);
+
         // Updating tray language must NEVER clobber TRAY_PAUSED (R3-06)
         let dummy_handle = ServiceHandle { hwnd: 0 };
         dummy_handle.update_tray_language(false);
         assert!(is_recording_paused());
         dummy_handle.update_tray_language(true);
         assert!(is_recording_paused());
+
+        // Privacy generation monotonically advances
+        let p0 = current_privacy_gen();
+        let p1 = bump_privacy_gen();
+        assert!(p1 > p0);
+        assert_eq!(current_privacy_gen(), p1);
 
         set_recording_paused(false);
         let e2 = current_capture_epoch();

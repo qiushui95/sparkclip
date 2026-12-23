@@ -6,6 +6,7 @@ pub struct PrivacySnapshot {
     pub capture_allowed: bool,
     pub ignore_passwords: bool,
     pub excluded_apps: Vec<String>,
+    pub privacy_gen: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,7 @@ pub struct RetentionPolicy {
     pub pruning_allowed: bool,
     pub history_limit: usize,
     pub retention_days: u32,
+    pub privacy_gen: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -23,6 +25,7 @@ struct RuntimePolicyState {
     excluded_apps: Vec<String>,
     history_limit: usize,
     retention_days: u32,
+    privacy_gen: u64,
 }
 
 /// Atomically publishes and exposes active privacy and retention settings together with
@@ -45,17 +48,29 @@ impl RuntimePolicy {
                 excluded_apps: cfg.excluded_apps.clone(),
                 history_limit: cfg.history_limit,
                 retention_days: cfg.retention_days,
+                privacy_gen: 0,
             })),
         }
     }
 
-    pub fn publish_from_config(&self, cfg: &Config, safe_mode: bool) {
+    /// Publishes updated settings atomically. Returns `true` if privacy rules
+    /// (`safe_mode`, `ignore_passwords`, or `excluded_apps`) changed, incrementing
+    /// `privacy_gen` so any in-flight clipboard or image capture is invalidated before
+    /// SQLite insertion (R4-03).
+    pub fn publish_from_config(&self, cfg: &Config, safe_mode: bool) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let privacy_changed = st.safe_mode != safe_mode
+            || st.ignore_passwords != cfg.ignore_passwords
+            || st.excluded_apps != cfg.excluded_apps;
         st.safe_mode = safe_mode;
         st.ignore_passwords = cfg.ignore_passwords;
         st.excluded_apps = cfg.excluded_apps.clone();
         st.history_limit = cfg.history_limit;
         st.retention_days = cfg.retention_days;
+        if privacy_changed {
+            st.privacy_gen = st.privacy_gen.wrapping_add(1);
+        }
+        privacy_changed
     }
 
     pub fn privacy_snapshot(&self) -> PrivacySnapshot {
@@ -64,6 +79,7 @@ impl RuntimePolicy {
             capture_allowed: !st.safe_mode,
             ignore_passwords: st.ignore_passwords,
             excluded_apps: st.excluded_apps.clone(),
+            privacy_gen: st.privacy_gen,
         }
     }
 
@@ -74,6 +90,7 @@ impl RuntimePolicy {
             pruning_allowed: !st.safe_mode,
             history_limit: st.history_limit,
             retention_days: st.retention_days,
+            privacy_gen: st.privacy_gen,
         }
     }
 }
@@ -149,5 +166,32 @@ mod tests {
         let ret2 = policy.retention_snapshot();
         db.prune(ret2.history_limit, ret2.retention_days).unwrap();
         assert_eq!(db.list_summaries().unwrap().len(), 401);
+    }
+
+    #[test]
+    fn privacy_rule_changes_advance_privacy_gen_to_invalidate_in_flight_captures() {
+        let mut cfg = Config::default();
+        let policy = RuntimePolicy::from_config(&cfg, false);
+        let g0 = policy.privacy_snapshot().privacy_gen;
+        assert_eq!(policy.retention_snapshot().privacy_gen, g0);
+
+        // Retention-only change must NOT bump privacy_gen
+        cfg.history_limit = 250;
+        assert!(!policy.publish_from_config(&cfg, false));
+        assert_eq!(policy.privacy_snapshot().privacy_gen, g0);
+
+        // Adding an excluded app bumps privacy_gen
+        cfg.excluded_apps.push("secret.exe".into());
+        assert!(policy.publish_from_config(&cfg, false));
+        let g1 = policy.privacy_snapshot().privacy_gen;
+        assert_ne!(g1, g0);
+        assert_eq!(policy.retention_snapshot().privacy_gen, g1);
+
+        // Toggling ignore_passwords bumps privacy_gen again
+        cfg.ignore_passwords = !cfg.ignore_passwords;
+        assert!(policy.publish_from_config(&cfg, false));
+        let g2 = policy.privacy_snapshot().privacy_gen;
+        assert_ne!(g2, g1);
+        assert_eq!(policy.retention_snapshot().privacy_gen, g2);
     }
 }

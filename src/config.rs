@@ -138,6 +138,12 @@ impl WindowPosition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Persisted FIRST (before `lang` and privacy fields) ONLY while a corrupted/missing
+    /// config is awaiting explicit user confirmation. Placing it at the top of `config.toml`
+    /// ensures prefix truncation can never silently clear Safe Mode (R4-04).
+    /// Skipped during normal serialization so standard `config.toml` files remain clean.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_privacy_confirmation: bool,
     pub lang: Language,
     pub theme: ThemeMode,
     pub material: MaterialMode,
@@ -159,10 +165,6 @@ pub struct Config {
     pub check_updates: bool,
     pub skipped_version: String,
     pub last_update_check: i64,
-    /// Persisted ONLY while a corrupted/missing config is awaiting explicit user confirmation.
-    /// Skipped during normal serialization so standard `config.toml` files remain clean.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub needs_privacy_confirmation: bool,
 }
 
 impl Default for Config {
@@ -261,20 +263,25 @@ fn is_exact_inno_bootstrap_table(table: &toml::Table) -> bool {
     table.len() == 2 && table.contains_key("lang") && table.contains_key("startup")
 }
 
-/// Safety-critical privacy & retention fields that every full SparkClip config contains.
+/// Safety-critical top, privacy/retention, and tail fields present in every full SparkClip
+/// config from v0.1.0 onward. Requiring both the top (`lang`), middle privacy/retention keys,
+/// and tail (`last_update_check`) guarantees both prefix and suffix truncation trigger Safe Mode.
 fn has_required_safety_keys(table: &toml::Table) -> bool {
-    table.contains_key("history_limit")
+    table.contains_key("lang")
+        && table.contains_key("history_limit")
         && table.contains_key("retention_days")
         && table.contains_key("ignore_passwords")
         && table.contains_key("excluded_apps")
+        && table.contains_key("last_update_check")
 }
 
 impl Config {
-    /// Non-destructive defaults used when entering Safe Mode so that if the user later
-    /// confirms settings without inspecting retention limits, existing history is not pruned.
+    /// Truly non-destructive defaults used when entering Safe Mode so that if the user later
+    /// confirms settings without inspecting retention limits, existing history (even >1000 items)
+    /// is never pruned (`0` = unlimited items, `0` = never auto-clear).
     pub fn safe_mode_defaults() -> Self {
         Self {
-            history_limit: 1000,
+            history_limit: 0,
             retention_days: 0,
             needs_privacy_confirmation: true,
             ..Self::default()
@@ -477,13 +484,13 @@ mod tests {
         let cfg_path = dir.path().join("config.toml");
         let fake_db = dir.path().join("history.db");
 
-        // 1. Corrupted TOML syntax -> flagged corrupted, backup created, safe non-destructive defaults
+        // 1. Corrupted TOML syntax -> flagged corrupted, backup created, truly non-destructive defaults
         fs::write(&cfg_path, "history_limit = \"not_a_number\"\n").unwrap();
         let res = Config::load_checked_from(&cfg_path, None);
         assert!(res.corrupted);
         assert!(res.config.needs_privacy_confirmation);
-        assert_eq!(res.config.history_limit, 1000);
-        assert_eq!(res.config.retention_days, 0);
+        assert_eq!(res.config.history_limit, 0, "Safe Mode default must be unlimited (0)");
+        assert_eq!(res.config.retention_days, 0, "Safe Mode default must never auto-clear (0)");
         assert!(cfg_path.with_extension("toml.corrupt").exists());
 
         // 2. Empty / whitespace / comments-only config -> flagged corrupted
@@ -553,7 +560,62 @@ mod tests {
             "User-added excluded app must persist across restart in Safe Mode"
         );
 
-        // 8. Explicit Safe Mode confirmation clears flag, persists cleanly, and exits Safe Mode
+        // 8. Safe Mode config serializes `needs_privacy_confirmation = true` FIRST, and
+        //    even if truncated right after `excluded_apps`, Safe Mode is NEVER silently cleared (R4-04).
+        let raw_safe = fs::read_to_string(&cfg_path).unwrap();
+        let pos_flag = raw_safe
+            .find("needs_privacy_confirmation = true")
+            .expect("needs_privacy_confirmation must be serialized");
+        let pos_lang = raw_safe.find("lang =").expect("lang must be serialized");
+        let pos_excl = raw_safe
+            .find("excluded_apps =")
+            .expect("excluded_apps must be serialized");
+        assert!(
+            pos_flag < pos_lang && pos_lang < pos_excl,
+            "needs_privacy_confirmation must be serialized at the top before lang and excluded_apps"
+        );
+        let after_excl_end = raw_safe[pos_excl..]
+            .find(']')
+            .map(|i| pos_excl + i + 1)
+            .expect("closing bracket of excluded_apps");
+        let truncated_after_excl = &raw_safe[..after_excl_end];
+        let trunc_path = dir.path().join("config_trunc.toml");
+        fs::write(&trunc_path, truncated_after_excl).unwrap();
+        let res_trunc_safe = Config::load_checked_from(&trunc_path, Some(&fake_db));
+        assert!(
+            res_trunc_safe.corrupted && res_trunc_safe.config.needs_privacy_confirmation,
+            "Config truncated after excluded_apps must stay in Safe Mode"
+        );
+
+        // 9. Authentic v0.1.0 full config (no newer fields, has lang + privacy + last_update_check)
+        //    loads cleanly without entering Safe Mode.
+        let v010_toml = concat!(
+            "lang = \"uk\"\n",
+            "theme = \"dark\"\n",
+            "material = \"mica\"\n",
+            "accent = \"auto\"\n",
+            "hotkey = \"Win+V\"\n",
+            "emoji_hotkey = \"Alt+Period\"\n",
+            "position = \"cursor\"\n",
+            "startup = true\n",
+            "history_limit = 500\n",
+            "retention_days = 30\n",
+            "ignore_passwords = true\n",
+            "excluded_apps = [\"KeePassXC.exe\"]\n",
+            "recent_emoji = [\"🔥\"]\n",
+            "recent_symbols = [\"→\"]\n",
+            "check_updates = true\n",
+            "skipped_version = \"\"\n",
+            "last_update_check = 0\n",
+        );
+        let v010_path = dir.path().join("config_v010.toml");
+        fs::write(&v010_path, v010_toml).unwrap();
+        let res_v010 = Config::load_checked_from(&v010_path, Some(&fake_db));
+        assert!(!res_v010.corrupted, "Authentic v0.1.0 config must load cleanly");
+        assert_eq!(res_v010.config.lang, Language::Uk);
+        assert_eq!(res_v010.config.history_limit, 500);
+
+        // 10. Explicit Safe Mode confirmation clears flag, persists cleanly, and exits Safe Mode
         let mut confirmed = restarted.config;
         confirmed.history_limit = 250;
         confirmed.retention_days = 90;

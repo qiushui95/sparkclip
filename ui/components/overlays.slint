@@ -110,7 +110,7 @@ export component FilterMenuOverlay inherits Rectangle {
 export component MoreMenuOverlay inherits Rectangle {
     in property <bool> paused: false;
     in property <bool> has-unpinned: true;
-    callback toggle-pause();
+    callback set-paused(bool);
     callback ask-clear();
     callback open-shortcuts();
     callback open-settings();
@@ -144,7 +144,7 @@ export component MoreMenuOverlay inherits Rectangle {
             MenuRow {
                 icon: paused ? @image-url("../../assets/icons/play.svg") : @image-url("../../assets/icons/pause.svg");
                 label: paused ? I18n.resume-recording : I18n.pause-recording;
-                clicked => { root.toggle-pause(); }
+                clicked => { root.set-paused(!root.paused); }
             }
             MenuRow {
                 icon: @image-url("../../assets/icons/clear.svg");

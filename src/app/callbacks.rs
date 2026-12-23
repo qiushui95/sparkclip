@@ -1,4 +1,4 @@
-use crate::app::controller::{parse_context_clip_id, Controller};
+use crate::app::controller::{latest_current_paste_feedback, parse_context_clip_id, Controller};
 use crate::app::workers::{OcrMailbox, PasteErrorMailbox, UpdateMailbox};
 use crate::config::{AccentMode, Config, Language, MaterialMode, ThemeMode, WindowPosition};
 use crate::diagnostics;
@@ -148,16 +148,22 @@ fn register_window_and_section_callbacks(
                         .lock()
                         .map(|mut q| q.drain(..).collect())
                         .unwrap_or_default();
-                    if let Some((uk, en)) = drained.into_iter().last() {
-                        let mut c = ctrl.borrow_mut();
-                        let msg = c.t(&uk, &en).to_string();
+                    let mut c = ctrl.borrow_mut();
+                    let cur_seq = c.paste_seq.load(std::sync::atomic::Ordering::SeqCst);
+                    if let Some(fb) = latest_current_paste_feedback(drained, cur_seq) {
+                        let msg = c.t(&fb.uk, &fb.en).to_string();
                         if c.popup_visible {
-                            c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                            c.show_notice(&app, msg, fb.is_error, false, app.as_weak(), &ctrl);
                         } else {
-                            // Popup is already hidden after async PNG paste: show non-intrusive
-                            // Windows tray error notification AND queue toast for next reopen.
-                            c.service.show_tray_error("SparkClip", &msg);
-                            c.pending_paste_error = Some((msg, std::time::Instant::now()));
+                            // Popup is already hidden after async paste: show non-intrusive
+                            // Windows tray notification AND queue toast for next reopen.
+                            c.service.show_tray_notice("SparkClip", &msg, fb.is_error);
+                            c.pending_paste_error = Some((
+                                fb.paste_seq,
+                                msg,
+                                fb.is_error,
+                                std::time::Instant::now(),
+                            ));
                         }
                     }
                     return;
@@ -536,8 +542,7 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
             let ok = if c.is_picker() {
-                c.paste_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = c.next_paste_seq();
                 c.shown_glyphs
                     .get(c.view().selected_index)
                     .map(|e| write_text(e.glyph.glyph).is_written())
@@ -638,30 +643,50 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
         app.on_undo_delete(move || {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
-            if let Some(restored_id) = c.restore_pending_undo() {
-                c.notice_timer.stop();
-                app.set_notice_visible(false);
-                app.set_notice_has_undo(false);
-                c.reload_from_db();
-                c.render_current_section(&app);
-                if let Some(pos) = c.shown_clips.iter().position(|r| r.id == restored_id) {
-                    c.view_mut().selected_index = pos;
-                    app.set_selected_index(pos as i32);
-                    c.sync_selected_clip_meta(&app);
-                    c.scroll_selected_clip_visible(&app);
+            match c.restore_pending_undo() {
+                Some(Ok(restored_id)) => {
+                    c.notice_timer.stop();
+                    app.set_notice_visible(false);
+                    app.set_notice_has_undo(false);
+                    c.reload_from_db();
+                    c.render_current_section(&app);
+                    if let Some(pos) = c.shown_clips.iter().position(|r| r.id == restored_id) {
+                        c.view_mut().selected_index = pos;
+                        app.set_selected_index(pos as i32);
+                        c.sync_selected_clip_meta(&app);
+                        c.scroll_selected_clip_visible(&app);
+                    }
+                    app.invoke_focus_search();
                 }
-                app.invoke_focus_search();
+                Some(Err(_)) => {
+                    let msg = c
+                        .t("Не вдалося повернути запис", "Failed to restore item")
+                        .to_string();
+                    c.show_notice(&app, msg, true, true, app.as_weak(), &ctrl);
+                }
+                None => {}
             }
         });
     }
 
-    // Pause / Resume recording (also handles Safe Mode explicit confirmation)
+    // Explicit Pause / Resume recording (never confirms Safe Mode — R4-01, R4-05)
     {
         let ctrl = Rc::clone(ctrl);
         let weak = app.as_weak();
-        app.on_toggle_pause(move || {
+        app.on_set_paused(move |desired_paused| {
             let Some(app) = weak.upgrade() else { return };
-            ctrl.borrow_mut().toggle_pause_recording(&app, &ctrl);
+            ctrl.borrow_mut()
+                .set_pause_recording(desired_paused, &app, &ctrl);
+        });
+    }
+
+    // Explicit Safe Mode confirmation (wired ONLY to the visible warning banner — R4-01)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_confirm_safe_mode(move || {
+            let Some(app) = weak.upgrade() else { return };
+            ctrl.borrow_mut().confirm_safe_mode_recording(&app, &ctrl);
         });
     }
 
@@ -755,8 +780,7 @@ fn register_preview_editor_and_tools_callbacks(
         app.on_copy_edited(move |text| {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
-            c.paste_seq
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = c.next_paste_seq();
             let ok = write_text(text.as_str()).is_written();
             let msg = if ok {
                 c.t("Скопійовано", "Copied").to_string()
@@ -978,8 +1002,7 @@ fn register_preview_editor_and_tools_callbacks(
                     .paste_text_and_hide(&app, &transformed, &ctrl);
             } else {
                 let mut c = ctrl.borrow_mut();
-                c.paste_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = c.next_paste_seq();
                 let copied = write_text(&transformed).is_written();
                 app.set_editor_text(transformed.into());
                 app.set_page("editor".into());
@@ -1156,21 +1179,30 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                     launched
                 };
                 if removed {
-                    let _ = set_autostart(false);
-                    let _ = c.commit_config_change(&app, &ctrl, |cfg| {
+                    if c.commit_config_change(&app, &ctrl, |cfg| {
                         cfg.elevated_mode = false;
                         cfg.startup = false;
-                    });
+                    }) {
+                        let _ = set_autostart(false);
+                    }
                 } else {
                     let msg = c
                         .t("Запит UAC скасовано", "UAC prompt cancelled")
                         .to_string();
                     c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 }
-            } else if set_autostart(next) {
-                let _ = c.commit_config_change(&app, &ctrl, |cfg| {
-                    cfg.startup = next;
-                });
+            } else {
+                // Save config.toml FIRST so a disk write failure never mutates HKCU Run (R4-08).
+                let _ = c.commit_config_with_os_effect(
+                    &app,
+                    &ctrl,
+                    |cfg| {
+                        cfg.startup = next;
+                    },
+                    || set_autostart(next),
+                    "Не вдалося оновити автозапуск у Windows",
+                    "Failed to update Windows startup setting",
+                );
             }
             c.sync_settings_props(&app);
         });
@@ -1194,21 +1226,21 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                     c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 }
             } else if is_running_elevated() {
-                if remove_elevated_task().is_ok() {
+                if remove_elevated_task().is_ok()
+                    && c.commit_config_change(&app, &ctrl, |cfg| {
+                        cfg.elevated_mode = false;
+                    })
+                {
                     if c.config.startup {
                         let _ = set_autostart(true);
                     }
-                    if c.commit_config_change(&app, &ctrl, |cfg| {
-                        cfg.elevated_mode = false;
-                    }) {
-                        let msg = c
-                            .t(
-                                "Вимкнено (застосується після перезапуску)",
-                                "Disabled (takes effect after restart)",
-                            )
-                            .to_string();
-                        c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
-                    }
+                    let msg = c
+                        .t(
+                            "Вимкнено (застосується після перезапуску)",
+                            "Disabled (takes effect after restart)",
+                        )
+                        .to_string();
+                    c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
                 }
                 c.sync_settings_props(&app);
             } else {
@@ -1218,12 +1250,12 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                     c.start_focus_watcher(&app, &ctrl);
                 }
                 if launched {
-                    if c.config.startup {
-                        let _ = set_autostart(true);
-                    }
                     if c.commit_config_change(&app, &ctrl, |cfg| {
                         cfg.elevated_mode = false;
                     }) {
+                        if c.config.startup {
+                            let _ = set_autostart(true);
+                        }
                         let msg = c
                             .t(
                                 "Режим Адміністратора вимкнено",
@@ -1249,11 +1281,17 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
             let next = !c.config.disable_win_clipboard;
-            if set_windows_clipboard_history_disabled(next)
-                && c.commit_config_change(&app, &ctrl, |cfg| {
+            // Save config.toml FIRST so a disk write failure never mutates Windows registry (R4-08).
+            if c.commit_config_with_os_effect(
+                &app,
+                &ctrl,
+                |cfg| {
                     cfg.disable_win_clipboard = next;
-                })
-            {
+                },
+                || set_windows_clipboard_history_disabled(next),
+                "Не вдалося оновити налаштування реєстру Windows",
+                "Failed to update Windows registry setting",
+            ) {
                 let msg = if next {
                     c.t(
                         "Вбудований Windows Win+V вимкнено",
@@ -1387,6 +1425,7 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                 100 => 250,
                 250 => 500,
                 500 => 1000,
+                1000 => 0,
                 _ => 100,
             };
             // Keep intermediate value strictly in draft (never save or push to workers!)

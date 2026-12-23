@@ -3,7 +3,7 @@ use crate::app::format::{
     quantity, summary_row_height,
 };
 use crate::app::runtime_policy::RuntimePolicy;
-use crate::app::workers::PasteErrorMailbox;
+use crate::app::workers::{PasteErrorMailbox, PasteFeedback};
 use crate::config::{AccentMode, Config, Language, ThemeMode};
 use crate::diagnostics;
 use crate::search::catalog::{find_glyph, GlyphGroup, GlyphItem, EMOJI_GROUPS, SYMBOL_GROUPS};
@@ -21,8 +21,7 @@ use crate::win32::clipboard::{
 use crate::win32::dcomp_backend;
 use crate::win32::paste::{capture_foreground_window, paste_into_window};
 use crate::win32::service::{
-    bump_history_gen, is_recording_paused, set_recording_paused, toggle_recording_paused,
-    ServiceHandle,
+    bump_history_gen, bump_privacy_gen, is_recording_paused, set_recording_paused, ServiceHandle,
 };
 use crate::win32::system::{
     is_running_elevated, is_window_elevated, read_reduce_motion, read_system_accent,
@@ -127,6 +126,86 @@ pub fn parse_context_clip_id(raw: &str) -> Option<i64> {
     raw.trim().parse::<i64>().ok().filter(|&id| id > 0)
 }
 
+/// Filters queued async paste notifications so stale PNG/paste feedback from an earlier
+/// paste generation is discarded after any newer copy or paste (R4-07).
+pub fn latest_current_paste_feedback(
+    drained: Vec<PasteFeedback>,
+    current_paste_seq: u64,
+) -> Option<PasteFeedback> {
+    drained
+        .into_iter()
+        .rfind(|fb| fb.paste_seq == current_paste_seq)
+}
+
+/// Two-phase commit for settings backed by Windows OS/registry state (R4-08):
+/// 1. Saves `config.toml` FIRST so a disk write failure NEVER mutates Windows registry.
+/// 2. Applies the OS/registry mutation; if that fails, rolls back `config.toml` to `prev`.
+pub fn apply_config_then_os_effect<T>(
+    persist: impl Fn(&T) -> std::io::Result<()>,
+    apply_os: impl FnOnce() -> bool,
+    prev: &T,
+    next: &T,
+) -> Result<(), bool> {
+    if persist(next).is_err() {
+        return Err(false); // config save failed; OS untouched
+    }
+    if apply_os() {
+        return Ok(());
+    }
+    let _ = persist(prev);
+    Err(true) // OS mutation failed; config rolled back
+}
+
+/// Core Undo restore transition shared with unit tests (R3-05, R4-06).
+/// Restores `pending_undo` into SQLite BEFORE clearing `ImageLifecycle` protection inside
+/// one DB lock; on failure, preserves BOTH `pending_undo` and PNG protection so the user
+/// can retry Undo without losing the record or its image files.
+fn restore_pending_undo_inner(
+    pending_undo: &mut Option<ClipRecord>,
+    db: &Mutex<Database>,
+    lifecycle: &ImageLifecycle,
+) -> Option<Result<i64, String>> {
+    let rec = pending_undo.as_ref()?.clone();
+    match db.lock() {
+        Ok(d) => match d.restore_record(&rec) {
+            Ok(restored_id) => {
+                lifecycle.set_pending_undo(None);
+                *pending_undo = None;
+                Some(Ok(restored_id))
+            }
+            Err(err) => Some(Err(err.to_string())),
+        },
+        Err(_) => Some(Err("database lock poisoned".to_string())),
+    }
+}
+
+fn push_paste_feedback_if_current(
+    mailbox: &PasteErrorMailbox,
+    paste_seq_ref: &AtomicU64,
+    expected_seq: u64,
+    is_error: bool,
+    uk: &str,
+    en: &str,
+    weak: slint::Weak<AppWindow>,
+) {
+    if paste_seq_ref.load(Ordering::SeqCst) != expected_seq {
+        return;
+    }
+    if let Ok(mut q) = mailbox.lock() {
+        q.push_back(PasteFeedback {
+            paste_seq: expected_seq,
+            is_error,
+            uk: uk.to_string(),
+            en: en.to_string(),
+        });
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            app.invoke_section_changed("__paste_error".into());
+        }
+    });
+}
+
 pub struct Controller {
     pub config: Config,
     pub db: Arc<Mutex<Database>>,
@@ -153,7 +232,7 @@ pub struct Controller {
     pub preview_item: Option<ClipRecord>,
 
     pub pending_undo: Option<ClipRecord>,
-    pub pending_paste_error: Option<(String, Instant)>,
+    pub pending_paste_error: Option<(u64, String, bool, Instant)>,
     pub thumb_cache: LruThumbCache,
     pub latest_release: Option<ReleaseInfo>,
     pub draft_limit: Option<usize>,
@@ -247,19 +326,10 @@ impl Controller {
 
     /// Atomically restores `pending_undo` back into SQLite BEFORE clearing its
     /// `ImageLifecycle` protection inside ONE DB lock (R3-05).
-    pub fn restore_pending_undo(&mut self) -> Option<i64> {
-        let rec = self.pending_undo.take()?;
-        let restored_id = rec.id;
-        if let Ok(d) = self.db.lock() {
-            let ok = d.restore_record(&rec).is_ok();
-            self.lifecycle.set_pending_undo(None);
-            if ok {
-                return Some(restored_id);
-            }
-        } else {
-            self.pending_undo = Some(rec);
-        }
-        None
+    /// On failure, preserves BOTH `self.pending_undo` and `ImageLifecycle` protection so
+    /// the deleted record and its PNG are not lost and the user can retry Undo (R4-06).
+    pub fn restore_pending_undo(&mut self) -> Option<Result<i64, String>> {
+        restore_pending_undo_inner(&mut self.pending_undo, &self.db, &self.lifecycle)
     }
 
     /// Atomically clears `pending_undo` protection and deletes its PNG files if
@@ -340,6 +410,17 @@ impl Controller {
         }
     }
 
+    fn publish_policy_locked(&self, safe_mode: bool) {
+        if self.policy.publish_from_config(&self.config, safe_mode) {
+            bump_privacy_gen();
+        }
+    }
+
+    pub fn next_paste_seq(&mut self) -> u64 {
+        self.pending_paste_error = None;
+        self.paste_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     /// Atomically persists an explicit user setting via `Config::save_explicit()`.
     /// Never claims success or mutates `self.config` when the disk write fails (R3-01).
     /// While in Safe Mode, preserves `needs_privacy_confirmation = true` so the user's
@@ -370,12 +451,59 @@ impl Controller {
         self.config = candidate;
         let safe_mode = Config::is_safe_mode();
         if let Ok(_db_guard) = self.db.lock() {
-            self.policy.publish_from_config(&self.config, safe_mode);
+            self.publish_policy_locked(safe_mode);
         } else {
-            self.policy.publish_from_config(&self.config, safe_mode);
+            self.publish_policy_locked(safe_mode);
         }
         app.set_safe_mode(safe_mode);
         true
+    }
+
+    /// Persists `config.toml` FIRST before mutating Windows registry/OS state; if the OS
+    /// mutation fails, rolls back `config.toml` so UI and Windows never diverge (R4-08).
+    pub fn commit_config_with_os_effect(
+        &mut self,
+        app: &AppWindow,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+        mutate: impl FnOnce(&mut Config),
+        apply_os: impl FnOnce() -> bool,
+        os_err_uk: &str,
+        os_err_en: &str,
+    ) -> bool {
+        let prev = self.config.clone();
+        let mut next = prev.clone();
+        mutate(&mut next);
+        if Config::is_safe_mode() {
+            next.needs_privacy_confirmation = true;
+        }
+
+        match apply_config_then_os_effect(|cfg| cfg.save_explicit(), apply_os, &prev, &next) {
+            Ok(()) => {
+                self.config = next;
+                let safe_mode = Config::is_safe_mode();
+                if let Ok(_db_guard) = self.db.lock() {
+                    self.publish_policy_locked(safe_mode);
+                } else {
+                    self.publish_policy_locked(safe_mode);
+                }
+                app.set_safe_mode(safe_mode);
+                true
+            }
+            Err(os_failed) => {
+                self.sync_settings_props_light(app);
+                let msg = if os_failed {
+                    self.t(os_err_uk, os_err_en).to_string()
+                } else {
+                    self.t(
+                        "Не вдалося зберегти налаштування",
+                        "Failed to save settings",
+                    )
+                    .to_string()
+                };
+                self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+                false
+            }
+        }
     }
 
     pub fn sync_settings_props(&self, app: &AppWindow) {
@@ -493,7 +621,7 @@ impl Controller {
         app.set_safe_mode(safe_mode);
         if let Ok(d) = self.db.lock() {
             // Publish updated limits & safe-mode state atomically INSIDE the DB lock (R3-02).
-            self.policy.publish_from_config(&self.config, safe_mode);
+            self.publish_policy_locked(safe_mode);
             if !safe_mode {
                 let protected = self.lifecycle.protected_filenames();
                 let _ = d.prune_with_protected(
@@ -507,50 +635,39 @@ impl Controller {
         self.sync_settings_props(app);
     }
 
-    pub fn toggle_pause_recording(
+    /// Sets explicit pause state (`true` = Pause, `false` = Resume) without blind toggling (R4-05).
+    /// Never confirms Safe Mode: attempting normal Resume while in Safe Mode shows the warning
+    /// banner instead so the user must explicitly confirm privacy settings (R4-01).
+    pub fn set_pause_recording(
         &mut self,
+        desired_paused: bool,
         app: &AppWindow,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
-        let currently_paused = is_recording_paused();
-        if currently_paused && Config::is_safe_mode() {
-            // Confirming Safe Mode explicitly clears `needs_privacy_confirmation` and writes
-            // config.toml atomically first; refuse to resume if disk write fails!
-            if self.config.confirm_safe_mode().is_err() {
-                let msg = self
-                    .t(
-                        "Не вдалося зберегти налаштування",
-                        "Failed to save settings",
-                    )
-                    .to_string();
-                self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
-                return;
+        if !desired_paused && Config::is_safe_mode() {
+            if app.get_page().as_str() != "list" {
+                app.set_page("list".into());
+                self.render_current_section(app);
             }
-            if let Ok(_db_guard) = self.db.lock() {
-                self.policy.publish_from_config(&self.config, false);
-            } else {
-                self.policy.publish_from_config(&self.config, false);
-            }
-            app.set_safe_mode(false);
-            let next = set_recording_paused(false);
-            self.paused = next;
-            self.service.refresh_tray();
-            app.set_paused(next);
+            self.paused = is_recording_paused();
+            app.set_paused(self.paused);
+            app.set_safe_mode(true);
             let msg = self
                 .t(
-                    "Налаштування підтверджено · запис відновлено",
-                    "Settings confirmed · recording resumed",
+                    "Перевірте налаштування та натисніть «Підтвердити» у банері",
+                    "Review settings and click Confirm in the banner",
                 )
                 .to_string();
-            self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
+            self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             return;
         }
 
-        let next = toggle_recording_paused();
+        let prev = is_recording_paused();
+        let next = set_recording_paused(desired_paused);
         self.paused = next;
         self.service.refresh_tray();
         app.set_paused(next);
-        if self.is_picker() || !self.paused {
+        if self.is_picker() || !self.paused || prev == next {
             let msg = if self.paused {
                 self.t("Запис на паузі", "Recording paused").to_string()
             } else {
@@ -558,6 +675,69 @@ impl Controller {
             };
             self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
         }
+    }
+
+    /// Explicit Safe Mode confirmation — wired ONLY to the visible Safe Mode warning banner
+    /// so it can never be triggered accidentally from a normal Resume menu item (R4-01).
+    pub fn confirm_safe_mode_recording(
+        &mut self,
+        app: &AppWindow,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        if !Config::is_safe_mode() {
+            return;
+        }
+        // Apply any pending retention draft into config before confirming
+        if let Some(l) = self.draft_limit.take() {
+            self.config.history_limit = l;
+        }
+        if let Some(d) = self.draft_days.take() {
+            self.config.retention_days = d;
+        }
+        if self.config.confirm_safe_mode().is_err() {
+            let msg = self
+                .t(
+                    "Не вдалося зберегти налаштування",
+                    "Failed to save settings",
+                )
+                .to_string();
+            self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+            return;
+        }
+        let mut pruned = false;
+        if let Ok(d) = self.db.lock() {
+            self.publish_policy_locked(false);
+            if self.config.history_limit > 0 || self.config.retention_days > 0 {
+                let protected = self.lifecycle.protected_filenames();
+                pruned = d
+                    .prune_with_protected(
+                        self.config.history_limit,
+                        self.config.retention_days,
+                        &protected,
+                    )
+                    .map(|n| n > 0)
+                    .unwrap_or(false);
+            }
+        } else {
+            self.publish_policy_locked(false);
+        }
+        app.set_safe_mode(false);
+        let next = set_recording_paused(false);
+        self.paused = next;
+        self.service.refresh_tray();
+        app.set_paused(next);
+        if pruned {
+            self.reload_from_db();
+            self.render_current_section(app);
+            self.sync_settings_props(app);
+        }
+        let msg = self
+            .t(
+                "Налаштування підтверджено · запис відновлено",
+                "Settings confirmed · recording resumed",
+            )
+            .to_string();
+        self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
     }
 
     pub fn clear_unpinned_items(
@@ -1071,10 +1251,11 @@ impl Controller {
         }
 
         self.render_current_section(app);
-        if let Some((msg, at)) = self.pending_paste_error.take()
+        if let Some((fb_seq, msg, is_error, at)) = self.pending_paste_error.take()
+            && fb_seq == self.paste_seq.load(Ordering::SeqCst)
             && at.elapsed() < Duration::from_secs(30)
         {
-            self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+            self.show_notice(app, msg, is_error, false, app.as_weak(), ctrl_rc);
         }
         position_and_show_popup(
             self.hwnd,
@@ -1118,8 +1299,12 @@ impl Controller {
             });
     }
 
-    pub fn write_clip_to_clipboard(&self, rec: &ClipRecord, plain: bool) -> ClipboardWriteOutcome {
-        self.paste_seq.fetch_add(1, Ordering::SeqCst);
+    pub fn write_clip_to_clipboard(&mut self, rec: &ClipRecord, plain: bool) -> ClipboardWriteOutcome {
+        let _ = self.next_paste_seq();
+        self.write_clip_to_clipboard_raw(rec, plain)
+    }
+
+    fn write_clip_to_clipboard_raw(&self, rec: &ClipRecord, plain: bool) -> ClipboardWriteOutcome {
         if plain {
             return write_text(&rec.plain_text());
         }
@@ -1147,6 +1332,33 @@ impl Controller {
         }
     }
 
+    fn spawn_paste_into_window(
+        &self,
+        prev: isize,
+        written_seq: u32,
+        my_paste_seq: u64,
+        weak: slint::Weak<AppWindow>,
+    ) {
+        if prev == 0 {
+            return;
+        }
+        let paste_seq_ref = Arc::clone(&self.paste_seq);
+        let err_mailbox = Arc::clone(&self.paste_error_mailbox);
+        std::thread::spawn(move || {
+            if !paste_into_window(prev, written_seq) && current_clipboard_seq() == written_seq {
+                push_paste_feedback_if_current(
+                    &err_mailbox,
+                    &paste_seq_ref,
+                    my_paste_seq,
+                    false,
+                    "Скопійовано в буфер (натисніть Ctrl+V)",
+                    "Copied to clipboard (press Ctrl+V to paste)",
+                    weak,
+                );
+            }
+        });
+    }
+
     pub fn paste_clip_record(
         &mut self,
         app: &AppWindow,
@@ -1165,7 +1377,7 @@ impl Controller {
             return;
         }
         let prev = self.prev_hwnd;
-        let my_paste_seq = self.paste_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let my_paste_seq = self.next_paste_seq();
         if !plain && rec.kind == ClipKind::Image {
             let Some(path) = rec.image_path.clone().filter(|p| Path::new(p).is_file()) else {
                 let msg = self
@@ -1181,17 +1393,15 @@ impl Controller {
             self.hide_popup_window(app);
             std::thread::spawn(move || {
                 let Some(dib) = load_png_as_dib(Path::new(&path)) else {
-                    if let Ok(mut q) = err_mailbox.lock() {
-                        q.push_back((
-                            "Не вдалося декодувати PNG".into(),
-                            "Failed to decode PNG image".into(),
-                        ));
-                    }
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = weak_err.upgrade() {
-                            app.invoke_section_changed("__paste_error".into());
-                        }
-                    });
+                    push_paste_feedback_if_current(
+                        &err_mailbox,
+                        &paste_seq_ref,
+                        my_paste_seq,
+                        true,
+                        "Не вдалося декодувати PNG",
+                        "Failed to decode PNG image",
+                        weak_err,
+                    );
                     return;
                 };
 
@@ -1200,22 +1410,31 @@ impl Controller {
                     paste_seq_ref.load(Ordering::SeqCst) == my_paste_seq
                 }) {
                     ClipboardWriteOutcome::Written(written_seq) => {
-                        if prev != 0 {
-                            let _ = paste_into_window(prev, written_seq);
+                        if prev != 0
+                            && !paste_into_window(prev, written_seq)
+                            && current_clipboard_seq() == written_seq
+                        {
+                            push_paste_feedback_if_current(
+                                &err_mailbox,
+                                &paste_seq_ref,
+                                my_paste_seq,
+                                false,
+                                "Скопійовано в буфер (натисніть Ctrl+V)",
+                                "Copied to clipboard (press Ctrl+V to paste)",
+                                weak_err,
+                            );
                         }
                     }
                     ClipboardWriteOutcome::Failed => {
-                        if let Ok(mut q) = err_mailbox.lock() {
-                            q.push_back((
-                                "Не вдалося скопіювати зображення в буфер".into(),
-                                "Failed to copy image to clipboard".into(),
-                            ));
-                        }
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(app) = weak_err.upgrade() {
-                                app.invoke_section_changed("__paste_error".into());
-                            }
-                        });
+                        push_paste_feedback_if_current(
+                            &err_mailbox,
+                            &paste_seq_ref,
+                            my_paste_seq,
+                            true,
+                            "Не вдалося скопіювати зображення в буфер",
+                            "Failed to copy image to clipboard",
+                            weak_err,
+                        );
                     }
                     ClipboardWriteOutcome::LostOwnership | ClipboardWriteOutcome::Cancelled => {}
                 }
@@ -1223,14 +1442,10 @@ impl Controller {
             return;
         }
 
-        match self.write_clip_to_clipboard(&rec, plain) {
+        match self.write_clip_to_clipboard_raw(&rec, plain) {
             ClipboardWriteOutcome::Written(seq) => {
                 self.hide_popup_window(app);
-                if prev != 0 {
-                    std::thread::spawn(move || {
-                        let _ = paste_into_window(prev, seq);
-                    });
-                }
+                self.spawn_paste_into_window(prev, seq, my_paste_seq, app.as_weak());
             }
             ClipboardWriteOutcome::Failed => {
                 let msg = self
@@ -1250,16 +1465,12 @@ impl Controller {
         text: &str,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
-        self.paste_seq.fetch_add(1, Ordering::SeqCst);
+        let my_paste_seq = self.next_paste_seq();
         let prev = self.prev_hwnd;
         match write_text(text) {
             ClipboardWriteOutcome::Written(seq) => {
                 self.hide_popup_window(app);
-                if prev != 0 {
-                    std::thread::spawn(move || {
-                        let _ = paste_into_window(prev, seq);
-                    });
-                }
+                self.spawn_paste_into_window(prev, seq, my_paste_seq, app.as_weak());
             }
             ClipboardWriteOutcome::Failed => {
                 let msg = self
@@ -1373,5 +1584,115 @@ mod tests {
         assert_eq!(parse_context_clip_id("-1"), None);
         assert_eq!(parse_context_clip_id("0"), None);
         assert_eq!(parse_context_clip_id("abc"), None);
+    }
+
+    #[test]
+    fn stale_paste_feedback_is_filtered_out_after_newer_paste_generation() {
+        let stale = PasteFeedback {
+            paste_seq: 1,
+            is_error: true,
+            uk: "Помилка 1".into(),
+            en: "Error 1".into(),
+        };
+        let current = PasteFeedback {
+            paste_seq: 2,
+            is_error: false,
+            uk: "Інфо 2".into(),
+            en: "Info 2".into(),
+        };
+        assert!(latest_current_paste_feedback(vec![stale.clone()], 2).is_none());
+        let picked = latest_current_paste_feedback(vec![stale, current], 2).expect("current");
+        assert_eq!(picked.paste_seq, 2);
+        assert!(!picked.is_error);
+        assert_eq!(picked.en, "Info 2");
+    }
+
+    #[test]
+    fn config_then_os_effect_never_mutates_os_on_save_error_and_rolls_back_on_os_error() {
+        use std::cell::Cell;
+
+        // 1. Config save fails -> OS mutation must NEVER be called
+        let os_called = Cell::new(false);
+        let res1 = apply_config_then_os_effect(
+            |_v: &bool| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "ro")),
+            || {
+                os_called.set(true);
+                true
+            },
+            &false,
+            &true,
+        );
+        assert_eq!(res1, Err(false));
+        assert!(!os_called.get(), "OS/registry must not be mutated if config save fails");
+
+        // 2. Config save succeeds, OS mutation fails -> config is rolled back to prev
+        let saved = Cell::new(false);
+        let res2 = apply_config_then_os_effect(
+            |v: &bool| {
+                saved.set(*v);
+                Ok(())
+            },
+            || false,
+            &false,
+            &true,
+        );
+        assert_eq!(res2, Err(true));
+        assert!(!saved.get(), "Config must roll back to previous value if OS mutation fails");
+
+        // 3. Both succeed
+        let res3 = apply_config_then_os_effect(
+            |v: &bool| {
+                saved.set(*v);
+                Ok(())
+            },
+            || true,
+            &false,
+            &true,
+        );
+        assert_eq!(res3, Ok(()));
+        assert!(saved.get());
+    }
+
+    #[test]
+    fn failed_undo_preserves_pending_record_and_png_protection_until_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_dir = dir.path().join("img");
+        let db = Mutex::new(Database::open(&dir.path().join("h.db"), &img_dir).unwrap());
+        let lifecycle = ImageLifecycle::new();
+
+        let full = img_dir.join("img_undo_fail.png");
+        let thumb = img_dir.join("img_undo_fail_thumb.png");
+        std::fs::write(&full, b"png").unwrap();
+        std::fs::write(&thumb, b"thumb").unwrap();
+
+        let deleted = {
+            let d = db.lock().unwrap();
+            let id = d
+                .insert_image("img_undo_fail", &full, &thumb, 100, 100, 3, "App")
+                .unwrap();
+            let rec = d.delete_by_id(id).unwrap().expect("deleted");
+            lifecycle.set_pending_undo(Some(&rec));
+            // Simulate a read-only / transient DB write failure during Undo
+            d.set_query_only(true).unwrap();
+            rec
+        };
+        let orig_id = deleted.id;
+        let mut pending = Some(deleted);
+
+        // First Undo attempt fails -> MUST preserve pending_undo AND ImageLifecycle protection (R4-06)
+        let first = restore_pending_undo_inner(&mut pending, &db, &lifecycle);
+        assert!(matches!(first, Some(Err(_))), "Expected Err on read-only DB");
+        assert!(pending.is_some(), "pending_undo must NOT be lost on failed restore");
+        let prot = lifecycle.protected_filenames();
+        assert!(prot.contains("img_undo_fail.png"));
+        assert!(prot.contains("img_undo_fail_thumb.png"));
+
+        // Make DB writable again and retry Undo -> succeeds and clears protection
+        db.lock().unwrap().set_query_only(false).unwrap();
+        let retry = restore_pending_undo_inner(&mut pending, &db, &lifecycle);
+        assert_eq!(retry, Some(Ok(orig_id)));
+        assert!(pending.is_none());
+        assert!(lifecycle.protected_filenames().is_empty());
+        assert_eq!(db.lock().unwrap().list_all().unwrap().len(), 1);
     }
 }

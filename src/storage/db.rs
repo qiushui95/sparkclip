@@ -339,6 +339,12 @@ impl Database {
     }
 
     #[cfg(test)]
+    pub fn set_query_only(&self, on: bool) -> rusqlite::Result<()> {
+        self.conn
+            .execute_batch(if on { "PRAGMA query_only = ON;" } else { "PRAGMA query_only = OFF;" })
+    }
+
+    #[cfg(test)]
     pub fn list_all(&self) -> rusqlite::Result<Vec<ClipRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, content_hash, kind, text_content, source_app, language,
@@ -495,7 +501,7 @@ impl Database {
         Ok(existing)
     }
 
-    pub fn restore_record(&self, rec: &ClipRecord) -> rusqlite::Result<()> {
+    pub fn restore_record(&self, rec: &ClipRecord) -> rusqlite::Result<i64> {
         let files_list = if rec.files.is_empty() {
             None
         } else {
@@ -514,12 +520,22 @@ impl Database {
         } else {
             String::new()
         };
+        // Avoid `INSERT OR REPLACE`, which would silently overwrite an unrelated ID or
+        // discard fresher `updated_at`/`source_app` if the user re-copied the same content
+        // during the 5-second Undo window (R4-06).
         self.conn.execute(
-            "INSERT OR REPLACE INTO clips
+            "INSERT INTO clips
              (id, content_hash, kind, text_content, source_app, language,
               image_path, thumb_path, image_width, image_height, byte_size,
               file_dir, files_list, pinned, is_json, search_norm, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(content_hash) DO UPDATE SET
+                pinned = CASE WHEN clips.pinned != 0 OR excluded.pinned != 0 THEN 1 ELSE 0 END,
+                created_at = MIN(clips.created_at, excluded.created_at),
+                updated_at = MAX(clips.updated_at, excluded.updated_at),
+                source_app = CASE WHEN clips.source_app != '' THEN clips.source_app ELSE excluded.source_app END,
+                is_json = excluded.is_json,
+                search_norm = excluded.search_norm",
             params![
                 rec.id,
                 rec.content_hash,
@@ -541,7 +557,11 @@ impl Database {
                 rec.updated_at,
             ],
         )?;
-        Ok(())
+        self.conn.query_row(
+            "SELECT id FROM clips WHERE content_hash = ?1",
+            params![rec.content_hash],
+            |r| r.get(0),
+        )
     }
 
     #[cfg(test)]
@@ -1197,9 +1217,45 @@ mod tests {
         // Delete JSON item -> Undo via restore_record -> `is_json` MUST still be true!
         let json_id = summaries.iter().find(|s| s.is_json).expect("json item").id;
         let deleted = db.delete_by_id(json_id).unwrap().expect("deleted json");
-        db.restore_record(&deleted).unwrap();
+        let restored_id = db.restore_record(&deleted).unwrap();
+        assert_eq!(restored_id, json_id);
         let after = db.list_summaries().unwrap();
         let restored = after.iter().find(|s| s.id == json_id).expect("restored json");
         assert!(restored.is_json, "Undo must preserve is_json flag");
+    }
+
+    #[test]
+    fn restore_record_merges_cleanly_when_same_content_recopied_before_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("h.db"), &dir.path().join("img")).unwrap();
+
+        let id_orig = db.insert_text("shared snippet", "Notepad").unwrap();
+        assert!(db.toggle_pin(id_orig).unwrap());
+        // Force an older timestamp on the original record
+        db.conn
+            .execute(
+                "UPDATE clips SET created_at = 1000, updated_at = 1000 WHERE id = ?1",
+                params![id_orig],
+            )
+            .unwrap();
+        let deleted = db.delete_by_id(id_orig).unwrap().expect("deleted");
+
+        // User re-copies the exact same text from Chrome before clicking Undo
+        let id_new = db.insert_text("shared snippet", "Chrome").unwrap();
+        assert_ne!(id_new, id_orig);
+        let recopied_before_undo = db.get_by_id(id_new).unwrap().unwrap();
+        assert!(!recopied_before_undo.pinned);
+        assert!(recopied_before_undo.updated_at > deleted.updated_at);
+
+        // Undo merges instead of replacing: keeps the live row ID, fresher updated_at/source_app,
+        // AND restores the pinned flag + original created_at.
+        let restored_id = db.restore_record(&deleted).unwrap();
+        assert_eq!(restored_id, id_new);
+        assert_eq!(db.list_all().unwrap().len(), 1);
+        let merged = db.get_by_id(restored_id).unwrap().unwrap();
+        assert!(merged.pinned, "Undo merge must preserve pinned status");
+        assert_eq!(merged.created_at, 1000);
+        assert_eq!(merged.updated_at, recopied_before_undo.updated_at);
+        assert_eq!(merged.source_app, "Chrome");
     }
 }

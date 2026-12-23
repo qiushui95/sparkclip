@@ -45,3 +45,31 @@ jobs:
         run: |
           cargo build --release --locked
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bench-release.ps1 -ExePath target/release/sparkclip.exe
+
+      - name: Verify Inno Setup & WiX MSI installer builds
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Raw "Cargo.toml"
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            Write-Error "Could not find version in Cargo.toml"
+            exit 1
+          }
+          $ver = $Matches[1]
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/release/sparkclip.exe" "dist/sparkclip.exe" -Force
+
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$ver" "installer/sparkclip.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+          wix build -arch x64 -d "AppVersion=$ver.0" -d "ExePath=dist/sparkclip.exe" -d "RepoRoot=." -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -o "dist/SparkClip-v$ver-x64.msi" "installer/wix/sparkclip.wxs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

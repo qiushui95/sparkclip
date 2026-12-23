@@ -2,6 +2,31 @@
 
 All notable changes to **SparkClip** are documented in this file.
 
+## [0.1.4] - 2026-12-23
+
+### Highlights
+Major **stability, privacy, and data-integrity hardening** release: fail-closed Safe Mode for corrupted/missing configs, race-free PNG & Undo lifecycle management, instant privacy-rule enforcement, atomic settings persistence, background Unicode search migration, and verified third-party notices.
+
+### Privacy & Safe Mode Hardening
+- **Fail-Closed Safe Mode:** Detects corrupted, empty, truncated, or unexpectedly missing `config.toml` (when `history.db` already exists), creates a `.corrupt` backup, pauses clipboard capture, uses truly non-destructive unlimited defaults (`history_limit = 0`, `retention_days = 0`), and keeps Safe Mode active across restarts until explicitly confirmed from the always-visible warning banner.
+- **Separated Safe Mode Confirmation & Explicit Pause State:** Normal Resume actions (More menu `F10`, tray menu) can never silently confirm Safe Mode across any tab; tray and UI pass explicit `Pause` / `Resume` states instead of blind toggles so concurrent clicks never accidentally resume recording.
+- **Immediate Privacy Rule Invalidation:** Adding an excluded app or changing password filtering bumps a monotonic privacy generation checked inside the database lock before every text, file, and image insert, cancelling any in-flight capture from before the change.
+- **Protected Safe Mode Marker:** Serializes `needs_privacy_confirmation` at the top of `config.toml` and validates top, privacy, and tail schema keys so truncated files can never silently clear Safe Mode.
+
+### Data Integrity, Clipboard & UI Reliability
+- **Race-Free PNG & Undo Lifecycle:** Centralized `ImageLifecycle` ownership synchronized with the SQLite lock across background image encoding, `prune()`, `clear_unpinned()`, 5-second Undo, and fail-closed startup orphan cleanup (`img_*.png` only).
+- **Resilient Undo & Re-Copy Merge:** Failed Undo attempts preserve `pending_undo` and PNG protection so the user can retry without losing items, and restoring an item whose content was re-copied during the Undo window merges cleanly (`ON CONFLICT(content_hash) DO UPDATE`) preserving pinned state and fresher timestamps.
+- **Generation-Bound Paste Feedback:** Async PNG decode/copy errors and `paste_into_window()` fallbacks (e.g. UIPI / focus loss) are bound to paste generation so stale notices never appear after a newer copy/paste, and hidden-popup failures surface non-intrusively via tray notifications.
+- **Two-Phase Settings & Windows Registry Persistence:** Persists `config.toml` atomically before mutating Windows autostart or clipboard-history registry keys, rolling back cleanly if a registry update fails.
+- **Strict 64-Bit Context Menu IDs & Draft Retention Limits:** Context-menu actions bind strictly to full 64-bit SQLite clip IDs; cycling history limit (now including `Unlimited`) or retention days stays in draft until leaving Settings.
+- **Zero-Stall Unicode Search Migration:** Legacy databases upgrade `search_norm` incrementally in the background while read-only deep search works immediately for Cyrillic and apostrophe-normalized queries.
+
+### Installers, Packaging & Compliance
+- **Installer Upgrade & Uninstall Polish:** Preserves user-chosen WiX MSI options and install directory across upgrades (including from `v0.1.3`), adds 3-state Inno Setup registry restoration on uninstall, and verifies both Inno Setup and WiX MSI builds in CI.
+- **Verified Third-Party Notices:** Fixed `scripts/update-notices.ps1` to extract verbatim upstream copyright and license notices (never substituting Cargo `authors`) and fail loudly on missing notices, regenerating `THIRD_PARTY_NOTICES.md`.
+
+---
+
 ## [0.1.3] - 2026-12-19
 
 ### Highlights

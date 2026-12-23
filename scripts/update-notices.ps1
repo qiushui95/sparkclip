@@ -57,7 +57,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $flagLicensePath = Join-Path $repoRoot "assets/flags/LICENSE"
 
 function Find-LicenseFile([string]$Dir, [string[]]$PreferredNames, [bool]$AllowLicenseFallback = $true) {
-    $files = Get-ChildItem -Path $Dir -File -ErrorAction SilentlyContinue
+    $files = Get-ChildItem -Path $Dir -File -Force -ErrorAction SilentlyContinue
     foreach ($pref in $PreferredNames) {
         $hit = $files | Where-Object { $_.Name -ieq $pref } | Select-Object -First 1
         if ($hit) { return $hit.FullName }
@@ -70,8 +70,8 @@ function Find-LicenseFile([string]$Dir, [string[]]$PreferredNames, [bool]$AllowL
 }
 
 function Read-Trimmed([string]$Path) {
-    if (-not $Path -or -not (Test-Path $Path)) { return "" }
-    return ((Get-Content -Path $Path -Raw -Encoding UTF8) -replace "`r`n", "`n").Trim()
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return "" }
+    return ((Get-Content -LiteralPath $Path -Raw -Encoding UTF8) -replace "`r`n", "`n").Trim()
 }
 
 function Extract-CopyrightLines([string]$Text) {
@@ -80,12 +80,27 @@ function Extract-CopyrightLines([string]$Text) {
     $hits = @()
     foreach ($l in $lines) {
         $t = $l.Trim()
-        if (($t -cmatch '^(Copyright\s+(\(c\)|©|[0-9]{4})|©\s*[0-9]{4})') -and ($t -notmatch 'notices are retained')) {
+        if (($t -cmatch '^(Copyright\s+(\(c\)|\(C\)|©|\[?[0-9]{4}|[A-Za-z])|©\s*\[?[0-9]{4})') -and ($t -notmatch 'notices are retained')) {
             $t = ($t -replace '\s+(or|and)\s*$', '').TrimEnd(',', ';')
             if ($t) { $hits += $t }
         }
     }
     return $hits | Select-Object -Unique
+}
+
+function Find-UnparsedCopyrightLine([string]$Text) {
+    if (-not $Text) { return $null }
+    foreach ($l in ($Text -split "`n")) {
+        $t = $l.Trim()
+        if (-not $t) { continue }
+        if ($t -match '(?i)copyright|©') {
+            if ($t -match '(?i)The above copyright notice' -or $t -match '(?i)AUTHORS OR COPYRIGHT HOLDERS' -or $t -match '(?i)notices are retained') {
+                continue
+            }
+            return $t
+        }
+    }
+    return $null
 }
 
 $slintPkgs = $pkgs | Where-Object { $_.license -match 'LicenseRef-Slint' }
@@ -133,14 +148,15 @@ foreach ($p in $bsd2Pkgs) {
     $dir = Split-Path -Parent $p.manifest_path
     $licPath = Find-LicenseFile $dir @('LICENSE', 'LICENSE-BSD', 'LICENSE.txt', 'LICENSE.md', 'COPYING')
     $licText = Read-Trimmed $licPath
+    if (-not $licText) {
+        throw "Missing LICENSE file for BSD-2-Clause crate $($p.name) $($p.version) in $dir"
+    }
     [void]$sb.AppendLine("### ``$($p.name) $($p.version)`` ($($p.license))")
     if ($p.repository) { [void]$sb.AppendLine("- Repository: $($p.repository)") }
-    if ($licText) {
-        [void]$sb.AppendLine("")
-        [void]$sb.AppendLine('```text')
-        [void]$sb.AppendLine($licText)
-        [void]$sb.AppendLine('```')
-    }
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine('```text')
+    [void]$sb.AppendLine($licText)
+    [void]$sb.AppendLine('```')
     [void]$sb.AppendLine("")
 }
 [void]$sb.AppendLine("---")
@@ -152,14 +168,15 @@ foreach ($p in $bsd3Pkgs) {
     $dir = Split-Path -Parent $p.manifest_path
     $licPath = Find-LicenseFile $dir @('LICENSE', 'LICENSE-BSD', 'LICENSE.txt', 'LICENSE.md')
     $licText = Read-Trimmed $licPath
+    if (-not $licText) {
+        throw "Missing LICENSE file for BSD-3-Clause crate $($p.name) $($p.version) in $dir"
+    }
     [void]$sb.AppendLine("### ``$($p.name) $($p.version)`` ($($p.license))")
     if ($p.repository) { [void]$sb.AppendLine("- Repository: $($p.repository)") }
-    if ($licText) {
-        [void]$sb.AppendLine("")
-        [void]$sb.AppendLine('```text')
-        [void]$sb.AppendLine($licText)
-        [void]$sb.AppendLine('```')
-    }
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine('```text')
+    [void]$sb.AppendLine($licText)
+    [void]$sb.AppendLine('```')
     [void]$sb.AppendLine("")
 }
 [void]$sb.AppendLine("---")
@@ -191,18 +208,15 @@ foreach ($p in $zlibPkgs) {
     $dir = Split-Path -Parent $p.manifest_path
     $licPath = Find-LicenseFile $dir @('LICENSE', 'LICENSE-ZLIB', 'LICENSE.txt', 'LICENSE.md')
     $licText = Read-Trimmed $licPath
+    if (-not $licText) {
+        throw "Missing LICENSE file for Zlib crate $($p.name) $($p.version) in $dir"
+    }
     [void]$sb.AppendLine("### ``$($p.name) $($p.version)`` ($($p.license))")
     if ($p.repository) { [void]$sb.AppendLine("- Repository: $($p.repository)") }
-    if ($licText) {
-        [void]$sb.AppendLine("")
-        [void]$sb.AppendLine('```text')
-        [void]$sb.AppendLine($licText)
-        [void]$sb.AppendLine('```')
-    } else {
-        $auth = if ($p.authors -and $p.authors.Count -gt 0) { $p.authors -join ', ' } else { "The $($p.name) authors" }
-        [void]$sb.AppendLine("- Authors: $auth")
-        [void]$sb.AppendLine("- Licensed under the **Zlib License** (verbatim Zlib license terms reproduced below; the upstream crate tarball omits a standalone ``LICENSE`` file).")
-    }
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine('```text')
+    [void]$sb.AppendLine($licText)
+    [void]$sb.AppendLine('```')
     [void]$sb.AppendLine("")
 }
 [void]$sb.AppendLine("---")
@@ -223,20 +237,41 @@ if ($rusqlitePkg) {
     [void]$sb.AppendLine("")
 }
 
+# Verified upstream crates.io tarballs whose `Cargo.toml` `include` list omits a standalone
+# LICENSE file (never substitute Cargo `authors` as fabricated copyright holders).
+$knownOmittedMitTarballs = @{
+    'taffy|0.15.1' = 'MIT License (upstream crate tarball omits a standalone LICENSE file; repository: https://github.com/DioxusLabs/taffy)'
+}
+
 [void]$sb.AppendLine("### Other MIT-Only Crates & Copyright Holders")
 [void]$sb.AppendLine("")
 [void]$sb.AppendLine("Each crate below is distributed under the MIT License (same permission notice and warranty disclaimer as reproduced above):")
 [void]$sb.AppendLine("")
 foreach ($p in ($mitOnlyPkgs | Where-Object { $_.name -ne 'rusqlite' })) {
     $dir = Split-Path -Parent $p.manifest_path
+    $pkgKey = "$($p.name)|$($p.version)"
     $licPath = Find-LicenseFile $dir @('LICENSE', 'LICENSE-MIT', 'LICENSE.txt', 'LICENSE.md')
     $licText = Read-Trimmed $licPath
+    if (-not $licText) {
+        if ($knownOmittedMitTarballs.ContainsKey($pkgKey)) {
+            [void]$sb.AppendLine("- **``$($p.name) $($p.version)``** — $($knownOmittedMitTarballs[$pkgKey])")
+            continue
+        }
+        throw "Missing LICENSE file for MIT crate $($p.name) $($p.version) in $dir"
+    }
     $cLines = Extract-CopyrightLines $licText
     if ($cLines.Count -gt 0) {
         [void]$sb.AppendLine("- **``$($p.name) $($p.version)``** — $($cLines -join '; ')")
     } else {
-        $auth = if ($p.authors -and $p.authors.Count -gt 0) { $p.authors -join ', ' } else { "The $($p.name) contributors" }
-        [void]$sb.AppendLine("- **``$($p.name) $($p.version)``** — $auth")
+        $unparsed = Find-UnparsedCopyrightLine $licText
+        if ($unparsed) {
+            throw "Failed to parse copyright notice in $licPath for $($p.name) $($p.version): $unparsed"
+        }
+        if ($licText -match 'Permission is hereby granted, free of charge') {
+            [void]$sb.AppendLine("- **``$($p.name) $($p.version)``** — MIT License (upstream LICENSE file omits a copyright holder line; permission notice reproduced above)")
+        } else {
+            throw "Unexpected LICENSE file content in $licPath for $($p.name) $($p.version)"
+        }
     }
 }
 [void]$sb.AppendLine("")

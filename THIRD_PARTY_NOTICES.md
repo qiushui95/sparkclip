@@ -209,8 +209,28 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 ## 6. Zlib Rust Crates
 ### `foldhash 0.2.0` (Zlib)
 - Repository: https://github.com/orlp/foldhash
-- Authors: Orson Peters <orsonpeters@gmail.com>
-- Licensed under the **Zlib License** (verbatim Zlib license terms reproduced below; the upstream crate tarball omits a standalone `LICENSE` file).
+
+```text
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
+```
 
 ### `slotmap 1.1.1` (Zlib)
 - Repository: https://github.com/orlp/slotmap
@@ -269,12 +289,12 @@ THE SOFTWARE.
 Each crate below is distributed under the MIT License (same permission notice and warranty disclaimer as reproduced above):
 
 - **`clru 0.6.3`** — Copyright (c) 2020 Élie ROUDNINSKI (marmeladema) <xademax@gmail.com>
-- **`color_quant 1.1.0`** — nwin <nwin@users.noreply.github.com>
+- **`color_quant 1.1.0`** — Copyright (c) 2016 PistonDevelopers
 - **`derive_more 2.1.1`** — Copyright (c) 2016 Jelte Fennema
 - **`float-cmp 0.9.0`** — Copyright (c) 2014-2020 Optimal Computing (NZ) Ltd
 - **`fontdb 0.24.0`** — Copyright (c) 2020 Yevhenii Reizner
-- **`generic-array 0.14.7`** — Bartłomiej Kamiński <fizyk20@gmail.com>, Aaron Trent <novacrazy@gmail.com>
-- **`harfrust 0.12.0`** — The harfrust contributors
+- **`generic-array 0.14.7`** — Copyright (c) 2015 Bartłomiej Kamiński
+- **`harfrust 0.12.0`** — Copyright (c) HarfBuzz developers; Copyright (c) 2020 Yevhenii Reizner
 - **`imagesize 0.15.0`** — Copyright (c) 2017 Maiddog
 - **`libm 0.2.16`** — Copyright (c) 2018 Jorge Aparicio; Copyright © 2005-2020 Rich Felker, et al.; Copyright © 1993,2004 Sun Microsystems; Copyright © 2003-2011 David Schultz; Copyright © 2003-2009 Steven G. Kargl; Copyright © 2003-2009 Bruce D. Evans; Copyright © 2008 Stephen L. Moshier; Copyright © 2017-2018 Arm Limited
 - **`libsqlite3-sys 0.41.0`** — Copyright (c) 2014 The rusqlite developers
@@ -284,14 +304,14 @@ Each crate below is distributed under the MIT License (same permission notice an
 - **`pin-weak 1.1.0`** — Copyright (c) 2020 Olivier Goffart <ogoffart@sixtyfps.io>
 - **`pulldown-cmark 0.13.6`** — Copyright 2015 Google Inc. All rights reserved.
 - **`rgb 0.8.53`** — Copyright (c) 2019 Kornel
-- **`simd-adler32 0.3.10`** — Marvin Countryman <me@maar.vin>
+- **`simd-adler32 0.3.10`** — Copyright (c) [2021] [Marvin Countryman]
 - **`slab 0.4.12`** — Copyright (c) 2019 Carl Lerche
 - **`strict-num 0.1.1`** — Copyright (c) 2022 Yevhenii Reizner
 - **`strum 0.28.0`** — Copyright (c) 2019 Peter Glotfelty
-- **`taffy 0.15.1`** — Alice Cecile <alice.i.cecile@gmail.com>, Johnathan Kelley <jkelleyrtp@gmail.com>, Nico Burns <nico@nicoburns.com>
-- **`winnow 1.0.5`** — The winnow contributors
+- **`taffy 0.15.1`** — MIT License (upstream crate tarball omits a standalone LICENSE file; repository: https://github.com/DioxusLabs/taffy)
+- **`winnow 1.0.5`** — MIT License (upstream LICENSE file omits a copyright holder line; permission notice reproduced above)
 - **`xmlwriter 0.1.0`** — Copyright (c) 2019 Reizner Evgeniy
-- **`zmij 1.0.23`** — David Tolnay <dtolnay@gmail.com>
+- **`zmij 1.0.23`** — MIT License (upstream LICENSE file omits a copyright holder line; permission notice reproduced above)
 
 ---
 
@@ -542,15 +562,19 @@ Apache License
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` |
 | `float-cmp` | `0.9.0` | `MIT` |
 | `foldhash` | `0.2.0` | `Zlib` |
+| `font-types` | `0.12.7` | `MIT OR Apache-2.0` |
 | `fontdb` | `0.24.0` | `MIT` |
 | `fontique` | `0.12.0` | `Apache-2.0 OR MIT` |
-| `font-types` | `0.12.7` | `MIT OR Apache-2.0` |
 | `generic-array` | `0.14.7` | `MIT` |
 | `gif` | `0.14.2` | `MIT OR Apache-2.0` |
 | `harfrust` | `0.12.0` | `MIT` |
 | `hashbrown` | `0.16.1` | `MIT OR Apache-2.0` |
 | `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` |
 | `htmlparser` | `0.2.1` | `MIT OR Apache-2.0` |
+| `i-slint-backend-selector` | `1.19.1` | `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0` |
+| `i-slint-common` | `1.19.1` | `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0` |
+| `i-slint-core` | `1.19.1` | `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0` |
+| `i-slint-renderer-software` | `1.19.1` | `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0` |
 | `icu_collections` | `2.4.0` | `Unicode-3.0` |
 | `icu_decimal` | `2.4.0` | `Unicode-3.0` |
 | `icu_decimal_data` | `2.4.0` | `Unicode-3.0` |
@@ -565,12 +589,8 @@ Apache License
 | `icu_segmenter` | `2.4.0` | `Unicode-3.0` |
 | `icu_segmenter_data` | `2.4.0` | `Unicode-3.0` |
 | `image` | `0.25.10` | `MIT OR Apache-2.0` |
-| `imagesize` | `0.15.0` | `MIT` |
 | `image-webp` | `0.2.5` | `MIT OR Apache-2.0` |
-| `i-slint-backend-selector` | `1.19.1` | `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0` |
-| `i-slint-common` | `1.19.1` | `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0` |
-| `i-slint-core` | `1.19.1` | `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0` |
-| `i-slint-renderer-software` | `1.19.1` | `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0` |
+| `imagesize` | `0.15.0` | `MIT` |
 | `itoa` | `1.0.19` | `MIT OR Apache-2.0` |
 | `kurbo` | `0.13.2` | `Apache-2.0 OR MIT` |
 | `libm` | `0.2.16` | `MIT` |

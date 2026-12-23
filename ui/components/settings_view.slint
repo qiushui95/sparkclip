@@ -130,7 +130,7 @@ export component SettingsView inherits VerticalLayout {
     in property <bool> pref-check-updates: true;
     in property <bool> update-available: false;
     in property <bool> update-checking: false;
-    in property <string> current-version: "0.1.0";
+    in property <string> current-version: "0.1.4";
     in property <string> latest-version: "";
     in property <bool> has-crash-log: false;
 
@@ -427,7 +427,8 @@ export component SettingsView inherits VerticalLayout {
                 label: I18n.set-limit;
                 CycleChip {
                     y: (parent.height - self.height) / 2;
-                    text: I18n.uk ? (pref-limit + " записів") : (pref-limit + " items");
+                    text: pref-limit == 0 ? (I18n.uk ? "Без ліміту" : "Unlimited")
+                        : I18n.uk ? (pref-limit + " записів") : (pref-limit + " items");
                     clicked => { root.cycle-limit(); }
                 }
             }
@@ -753,7 +754,7 @@ export component ShortcutsView inherits VerticalLayout {
 }
 
 export component UpdateView inherits VerticalLayout {
-    in property <string> current-version: "0.1.0";
+    in property <string> current-version: "0.1.4";
     in property <string> latest-version: "";
     in property <string> changelog: "";
     in property <string> status-text: "";

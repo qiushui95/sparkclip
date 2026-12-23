@@ -186,7 +186,7 @@ export component AppWindow inherits Window {
     in-out property <bool> update-available: false;
     in-out property <bool> update-checking: false;
     in-out property <bool> update-downloading: false;
-    in property <string> current-version: "0.1.0";
+    in property <string> current-version: "0.1.4";
     in property <string> latest-version: "";
     in property <string> update-changelog: "";
     in property <string> update-status: "";
@@ -232,7 +232,8 @@ export component AppWindow inherits Window {
     callback paste-edited(string);
     callback copy-edited(string);
     callback picker-category-clicked(int);
-    callback toggle-pause();
+    callback set-paused(bool);
+    callback confirm-safe-mode();
     callback confirm-clear-unpinned();
     callback open-settings();
     callback open-shortcuts();
@@ -753,8 +754,10 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // 3. PAUSE BANNER (when recording paused on History / Pinned)
-                if root.paused && !root.is-picker: Rectangle {
+                // 3. SAFE MODE / PAUSE BANNER
+                // In Safe Mode, always show the warning banner across ALL tabs (including Emoji/Symbols)
+                // so the user can never confirm Safe Mode without seeing the warning (R4-01).
+                if root.safe-mode || (root.paused && !root.is-picker): Rectangle {
                     height: 36px;
 
                     HorizontalLayout {
@@ -799,7 +802,13 @@ export component AppWindow inherits Window {
                             }
                             res-ta := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.toggle-pause(); }
+                                clicked => {
+                                    if root.safe-mode {
+                                        root.confirm-safe-mode();
+                                    } else {
+                                        root.set-paused(false);
+                                    }
+                                }
                             }
                         }
                     }
@@ -813,7 +822,7 @@ export component AppWindow inherits Window {
                 }
 
                 // 3b. ONE-TIME CONTEXTUAL ADMIN MODE TIP
-                if root.show-admin-tip && !root.paused && !root.is-picker: Rectangle {
+                if root.show-admin-tip && !root.paused && !root.safe-mode && !root.is-picker: Rectangle {
                     height: 36px;
                     background: Theme.accent.with-alpha(0.08);
 
@@ -1365,9 +1374,9 @@ export component AppWindow inherits Window {
             if root.active-overlay == "more": MoreMenuOverlay {
                 paused: root.paused;
                 has-unpinned: root.has-unpinned;
-                toggle-pause => {
+                set-paused(desired) => {
                     root.active-overlay = "";
-                    root.toggle-pause();
+                    root.set-paused(desired);
                 }
                 ask-clear => {
                     root.active-overlay = "confirm-clear";
