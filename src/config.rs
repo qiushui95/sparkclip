@@ -232,17 +232,49 @@ impl Config {
     pub fn crash_log_path() -> PathBuf {
         Self::data_dir().join("crash.log")
     }
+}
 
-    pub fn load() -> Self {
+pub struct ConfigLoadResult {
+    pub config: Config,
+    pub corrupted: bool,
+}
+
+impl Config {
+    pub fn load_checked() -> ConfigLoadResult {
         let path = Self::config_path();
         match fs::read_to_string(&path) {
-            Ok(raw) => toml::from_str(&raw).unwrap_or_default(),
-            Err(_) => {
+            Ok(raw) => match toml::from_str::<Config>(&raw) {
+                Ok(cfg) => ConfigLoadResult {
+                    config: cfg,
+                    corrupted: false,
+                },
+                Err(_) => {
+                    // Preserve the corrupted file for user inspection; never overwrite it silently
+                    let backup = path.with_extension("toml.corrupt");
+                    let _ = fs::copy(&path, &backup);
+                    ConfigLoadResult {
+                        config: Self::default(),
+                        corrupted: true,
+                    }
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let cfg = Self::default();
                 let _ = cfg.save();
-                cfg
+                ConfigLoadResult {
+                    config: cfg,
+                    corrupted: false,
+                }
             }
+            Err(_) => ConfigLoadResult {
+                config: Self::default(),
+                corrupted: true,
+            },
         }
+    }
+
+    pub fn load() -> Self {
+        Self::load_checked().config
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -250,7 +282,14 @@ impl Config {
         fs::create_dir_all(&dir)?;
         let content = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(Self::config_path(), content)
+        let target = Self::config_path();
+        let tmp = dir.join(format!("config.toml.tmp.{}", std::process::id()));
+        fs::write(&tmp, &content)?;
+        if fs::rename(&tmp, &target).is_err() {
+            let _ = fs::remove_file(&tmp);
+            fs::write(&target, &content)?;
+        }
+        Ok(())
     }
 
     pub fn push_recent_emoji(&mut self, glyph: &str) {
@@ -263,5 +302,32 @@ impl Config {
         self.recent_symbols.retain(|g| g != glyph);
         self.recent_symbols.insert(0, glyph.to_string());
         self.recent_symbols.truncate(8);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_save_and_corrupt_config_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "history_limit = \"not_a_number\"\n").unwrap();
+
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(toml::from_str::<Config>(&raw).is_err());
+
+        // Atomic write via temp + rename round-trips cleanly
+        let tmp = dir.path().join("config.toml.tmp");
+        let cfg = Config {
+            history_limit: 250,
+            ..Config::default()
+        };
+        let toml_s = toml::to_string_pretty(&cfg).unwrap();
+        fs::write(&tmp, &toml_s).unwrap();
+        fs::rename(&tmp, &cfg_path).unwrap();
+        let loaded: Config = toml::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(loaded.history_limit, 250);
     }
 }

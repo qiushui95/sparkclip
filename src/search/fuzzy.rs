@@ -48,8 +48,8 @@ fn single_term_score(text: &str, term: &str) -> Option<usize> {
         for &qc in &q_chars[1..] {
             let max_end = (cur + 4).min(t_chars.len().saturating_sub(1));
             let mut found = None;
-            for idx in (cur + 1)..=max_end {
-                if t_chars[idx] == qc {
+            for (idx, &tc) in t_chars.iter().enumerate().take(max_end + 1).skip(cur + 1) {
+                if tc == qc {
                     found = Some(idx);
                     break;
                 }

@@ -110,6 +110,9 @@ pub fn parse_css_color(s: &str) -> Option<(u8, u8, u8, u8)> {
         return None;
     }
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -343,5 +346,27 @@ mod tests {
     fn keeps_plain_ukrainian_text() {
         let t = classify_text("Оновити макети для світлої теми й надіслати команді до 16:00.");
         assert_eq!(t.kind, ClipKind::Text);
+    }
+
+    #[test]
+    fn unicode_hashtags_never_panic() {
+        for sample in [
+            "#я1",
+            "#кіт",
+            "#їжа",
+            "#прив",
+            "#фбвг",
+            "#🔥",
+            "#🔥a",
+            "#🎨🎨",
+            "#日本語",
+            "#aя",
+            "#12я34",
+            "#",
+        ] {
+            let cls = classify_text(sample);
+            assert_eq!(cls.kind, ClipKind::Text, "unexpected kind for {sample}");
+            assert!(parse_css_color(sample).is_none());
+        }
     }
 }

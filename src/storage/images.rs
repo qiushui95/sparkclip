@@ -51,7 +51,7 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<RgbaImage> {
         pixel_offset += colors_used * 4;
     }
 
-    let row_bytes = (((w as usize * bpp as usize) + 31) / 32) * 4;
+    let row_bytes = (w as usize * bpp as usize).div_ceil(32) * 4;
     let needed = pixel_offset.checked_add(row_bytes.checked_mul(h as usize)?)?;
     if dib.len() < needed {
         return None;
@@ -144,7 +144,7 @@ pub fn save_rgba_image(img: &RgbaImage, images_dir: &Path) -> std::io::Result<Sa
 
     if !full_path.exists() {
         img.save(&full_path)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
     }
 
     if !thumb_path.exists() {
@@ -152,7 +152,7 @@ pub fn save_rgba_image(img: &RgbaImage, images_dir: &Path) -> std::io::Result<Sa
         let thumb = dyn_img.thumbnail(200, 120);
         thumb
             .save(&thumb_path)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
     }
 
     let byte_size = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
