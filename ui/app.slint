@@ -160,6 +160,7 @@ export component AppWindow inherits Window {
     in property <string> pref-lang: "en";
     in property <bool> pref-startup: false;
     in property <bool> pref-disable-win-clip: false;
+    in property <bool> pref-replace-win-emoji: true;
     in property <bool> pref-elevated-mode: false;
     in-out property <bool> show-admin-tip: false;
     in property <string> pref-theme: "system";
@@ -236,6 +237,7 @@ export component AppWindow inherits Window {
     callback set-lang(string);
     callback set-startup-toggle();
     callback toggle-disable-win-clip();
+    callback toggle-replace-win-emoji();
     callback toggle-elevated-mode();
     callback open-admin-tip-settings();
     callback dismiss-admin-tip();
@@ -1211,6 +1213,7 @@ export component AppWindow inherits Window {
                 pref-lang: root.pref-lang;
                 pref-startup: root.pref-startup;
                 pref-disable-win-clip: root.pref-disable-win-clip;
+                pref-replace-win-emoji: root.pref-replace-win-emoji;
                 pref-elevated-mode: root.pref-elevated-mode;
                 pref-theme: root.pref-theme;
                 pref-material: root.pref-material;
@@ -1234,6 +1237,7 @@ export component AppWindow inherits Window {
                 set-lang(l) => { root.set-lang(l); }
                 toggle-startup => { root.set-startup-toggle(); }
                 toggle-disable-win-clip => { root.toggle-disable-win-clip(); }
+                toggle-replace-win-emoji => { root.toggle-replace-win-emoji(); }
                 toggle-elevated-mode => { root.toggle-elevated-mode(); }
                 set-theme(th) => { root.set-theme(th); }
                 set-material(m) => { root.set-material(m); }
@@ -1280,6 +1284,7 @@ export component AppWindow inherits Window {
                 width: 100%;
                 height: 100%;
                 hotkey: root.pref-hotkey;
+                replace-win-emoji: root.pref-replace-win-emoji;
                 back => { root.go-back(); }
             }
 

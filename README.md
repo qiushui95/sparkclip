@@ -14,7 +14,7 @@ Ultra-fast clipboard history, pinned snippets, offline image OCR, smart text tra
 [![License: MIT](https://img.shields.io/badge/License-MIT-BAABFF?style=flat-square)](LICENSE)
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/sparkclip/)
 
-[**Download Installer (Win11 x64)**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Portable EXE / ZIP**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Changelog**](CHANGELOG.md) · [**Keyboard Shortcuts**](#keyboard-shortcuts)
+[**Download Installer (Win11 x64)**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Portable EXE / ZIP**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Changelog**](CHANGELOG.md) · [**Roadmap**](docs/ROADMAP.md) · [**Keyboard Shortcuts**](#keyboard-shortcuts)
 
 </div>
 
@@ -52,7 +52,7 @@ SparkClip is a **single standalone ~11 MB Windows binary** powered by native Win
 
 ## Highlights Built for Speed
 
-- **Native `Win + V` Replacement (Plus `Alt + V` & `Alt + .`)** — Low-level hook intercepts `Win + V` cleanly without popping the Start Menu, hides instantaneously, restores focus with high-resolution waitable timers, and pastes via `SendInput` (`Enter`) or plain text (`Shift + Enter`) — with non-blocking async decoding for large PNG screenshots.
+- **Native `Win + V` & `Win + .` / `Win + ;` Replacement** — Low-level hook intercepts `Win + V` (clipboard) and optionally `Win + .` / `Win + ;` (emoji, plus `Alt + .`) cleanly without popping the Start Menu or waking `TextInputHost.exe`, hides instantaneously, restores focus with high-resolution waitable timers, and pastes via `SendInput` (`Enter`) or plain text (`Shift + Enter`) — with non-blocking async decoding for large PNG screenshots.
 - **Works Over Administrator Windows *(Optional)*** — By default SparkClip runs completely without admin rights. Because Windows UIPI blocks non-elevated hooks over elevated apps (Task Manager, Admin PowerShell, Argus), Settings includes an optional **Work in Administrator windows** toggle that registers a battery-safe Scheduled Task (`HighestAvailable`) after a single UAC prompt.
 - **Hardware VBlank-Paced DirectComposition UI** — `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `FrameLatencyWaitableObject` synced to your display refresh rate, lazy D3D11 init (`0` GPU objects in tray), automatic `IDXGIDevice3::Trim()` on hide, and O(1) list virtualization (~19 mounted rows even at 1,000+ items).
 - **Offline Windows 11 OCR (`Extract text`)** — Press `Space` on any copied screenshot to extract Ukrainian/English text offline using Windows' native `Media.Ocr` engine with **zero bundled ML weights**, then edit or paste immediately. Save any clip as PNG via `Ctrl + S`.
@@ -84,7 +84,7 @@ Download `sparkclip.exe` from [**GitHub Releases**](https://github.com/rostikowb
 | Shortcut | Action |
 | :--- | :--- |
 | `Win + V` / `Alt + V` | Open or close **SparkClip** (customizable) |
-| `Alt + .` | Open directly to **Emoji** picker |
+| `Win + .` / `Win + ;` *(or `Alt + .`)* | Open directly to **Emoji** picker (toggleable in Settings) |
 | `↑` / `↓` / `1–9` / `Alt + 1–9` | Navigate or quick-paste clip `1–9` |
 | `Enter` / `Shift + Enter` | Paste item / Paste as plain text |
 | `Space` | Open inline **Quick Preview** (zoom images, OCR, edit text) |

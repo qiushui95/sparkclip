@@ -116,6 +116,7 @@ export component SettingsView inherits VerticalLayout {
     in property <string> pref-lang: "uk";
     in property <bool> pref-startup: false;
     in property <bool> pref-disable-win-clip: false;
+    in property <bool> pref-replace-win-emoji: true;
     in property <bool> pref-elevated-mode: false;
     in property <string> pref-theme: "system";
     in property <string> pref-material: "mica";
@@ -139,6 +140,7 @@ export component SettingsView inherits VerticalLayout {
     callback set-lang(string);
     callback toggle-startup();
     callback toggle-disable-win-clip();
+    callback toggle-replace-win-emoji();
     callback toggle-elevated-mode();
     callback set-theme(string);
     callback set-material(string);
@@ -248,6 +250,16 @@ export component SettingsView inherits VerticalLayout {
                     y: (parent.height - self.height) / 2;
                     checked: pref-disable-win-clip;
                     toggled => { root.toggle-disable-win-clip(); }
+                }
+            }
+
+            SettingRow {
+                label: I18n.set-replace-win-emoji;
+                subtitle: I18n.set-replace-win-emoji-sub;
+                ToggleSwitch {
+                    y: (parent.height - self.height) / 2;
+                    checked: pref-replace-win-emoji;
+                    toggled => { root.toggle-replace-win-emoji(); }
                 }
             }
 
@@ -702,6 +714,7 @@ component ShortcutRow inherits HorizontalLayout {
 
 export component ShortcutsView inherits VerticalLayout {
     in property <string> hotkey: "Win+V";
+    in property <bool> replace-win-emoji: true;
     callback back();
 
     spacing: 0px;
@@ -721,7 +734,7 @@ export component ShortcutsView inherits VerticalLayout {
             spacing: 2px;
             alignment: start;
 
-            ShortcutRow { label: I18n.uk ? "Відкрити буфер / емодзі" : "Open clipboard / emoji"; key1: hotkey; key2: "Alt+."; }
+            ShortcutRow { label: I18n.uk ? "Відкрити буфер / емодзі" : "Open clipboard / emoji"; key1: hotkey; key2: replace-win-emoji ? "Win+. / ;" : "Alt+."; }
             ShortcutRow { label: I18n.uk ? "Змінити розділ" : "Switch section"; key1: "Tab"; key2: "Shift+Tab"; }
             ShortcutRow { label: I18n.uk ? "Вибрати запис" : "Select item"; key1: "↑"; key2: "↓"; }
             ShortcutRow { label: I18n.uk ? "Вставити" : "Paste"; key1: "Enter"; }

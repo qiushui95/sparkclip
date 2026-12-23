@@ -278,6 +278,7 @@ impl Controller {
         app.set_pref_startup(self.config.startup);
         app.set_pref_elevated_mode(self.config.elevated_mode);
         app.set_pref_disable_win_clip(self.config.disable_win_clipboard);
+        app.set_pref_replace_win_emoji(self.config.replace_win_emoji);
         app.set_pref_theme(self.config.theme.as_str().into());
         app.set_pref_material(self.config.material.as_str().into());
         app.set_pref_accent(self.config.accent.as_str().into());
@@ -1346,6 +1347,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let service = start_background_service(
         config.hotkey.clone(),
         config.emoji_hotkey.clone(),
+        config.replace_win_emoji,
         config.lang == Language::Uk,
         move |ev| match ev {
             ServiceEvent::ClipboardChanged => {
@@ -2200,8 +2202,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 _ => "Win+V".into(),
             };
             let _ = c.config.save();
-            c.service
-                .reload_hotkeys(&c.config.hotkey, &c.config.emoji_hotkey);
+            c.service.reload_hotkeys(
+                &c.config.hotkey,
+                &c.config.emoji_hotkey,
+                c.config.replace_win_emoji,
+            );
             c.sync_settings_props(&app);
         });
     }
@@ -2352,6 +2357,37 @@ fn main() -> Result<(), slint::PlatformError> {
                 };
                 c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
             }
+            c.sync_settings_props(&app);
+        });
+    }
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let weak = app.as_weak();
+        app.on_toggle_replace_win_emoji(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let next = !c.config.replace_win_emoji;
+            c.config.replace_win_emoji = next;
+            let _ = c.config.save();
+            c.service.reload_hotkeys(
+                &c.config.hotkey,
+                &c.config.emoji_hotkey,
+                c.config.replace_win_emoji,
+            );
+            let msg = if next {
+                c.t(
+                    "Win+. та Win+; відкривають емодзі SparkClip",
+                    "Win+. & Win+; now open SparkClip emoji",
+                )
+                .to_string()
+            } else {
+                c.t(
+                    "Системні Win+. та Win+; відновлено (для GIF)",
+                    "Restored Windows Win+. & Win+; (for GIFs)",
+                )
+                .to_string()
+            };
+            c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
             c.sync_settings_props(&app);
         });
     }

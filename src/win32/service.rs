@@ -86,6 +86,7 @@ impl ParsedHotkey {
                 "shift" => shift = true,
                 "win" | "meta" | "super" => win = true,
                 "period" | "." => vk = Some(0xBE), // VK_OEM_PERIOD
+                "semicolon" | ";" => vk = Some(0xBA), // VK_OEM_1
                 "comma" | "," => vk = Some(0xBC),  // VK_OEM_COMMA
                 "space" => vk = Some(0x20),
                 other => {
@@ -170,11 +171,12 @@ impl ParsedHotkey {
 static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_MAIN_KEY: AtomicU32 = AtomicU32::new(0);
 static HOOK_EMOJI_KEY: AtomicU32 = AtomicU32::new(0);
+static HOOK_WIN_EMOJI: AtomicBool = AtomicBool::new(false);
 static TRAY_UK: AtomicBool = AtomicBool::new(true);
 static TRAY_PAUSED: AtomicBool = AtomicBool::new(false);
 static EVENT_TX: OnceLock<mpsc::Sender<ServiceEvent>> = OnceLock::new();
-static CURRENT_KEYS: std::sync::Mutex<(String, String)> =
-    std::sync::Mutex::new((String::new(), String::new()));
+static CURRENT_KEYS: std::sync::Mutex<(String, String, bool)> =
+    std::sync::Mutex::new((String::new(), String::new(), true));
 
 pub struct SingleInstanceGuard {
     _handle: isize,
@@ -249,9 +251,9 @@ pub struct ServiceHandle {
 }
 
 impl ServiceHandle {
-    pub fn reload_hotkeys(&self, main_key: &str, emoji_key: &str) {
+    pub fn reload_hotkeys(&self, main_key: &str, emoji_key: &str, replace_win_emoji: bool) {
         if let Ok(mut g) = CURRENT_KEYS.lock() {
-            *g = (main_key.to_string(), emoji_key.to_string());
+            *g = (main_key.to_string(), emoji_key.to_string(), replace_win_emoji);
         }
         let hwnd = HWND(self.hwnd as *mut c_void);
         if !hwnd.0.is_null() {
@@ -285,12 +287,13 @@ impl ServiceHandle {
 pub fn start_background_service(
     main_hotkey: String,
     emoji_hotkey: String,
+    replace_win_emoji: bool,
     is_uk: bool,
     on_event: impl Fn(ServiceEvent) + Send + 'static,
 ) -> ServiceHandle {
     TRAY_UK.store(is_uk, Ordering::SeqCst);
     if let Ok(mut g) = CURRENT_KEYS.lock() {
-        *g = (main_hotkey, emoji_hotkey);
+        *g = (main_hotkey, emoji_hotkey, replace_win_emoji);
     }
 
     let (tx, rx) = mpsc::channel::<ServiceEvent>();
@@ -383,12 +386,13 @@ unsafe fn apply_hotkeys(hwnd: HWND, ll_hook: &mut Option<HHOOK>) {
     HOOK_MAIN_KEY.store(0, Ordering::SeqCst);
     HOOK_EMOJI_KEY.store(0, Ordering::SeqCst);
 
-    let (main_s, emoji_s) = CURRENT_KEYS
+    let (main_s, emoji_s, replace_win_emoji) = CURRENT_KEYS
         .lock()
         .map(|g| g.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|_| (String::new(), String::new(), false));
 
-    let mut needs_hook = false;
+    HOOK_WIN_EMOJI.store(replace_win_emoji, Ordering::SeqCst);
+    let mut needs_hook = replace_win_emoji;
 
     if let Some(hk) = ParsedHotkey::parse(&main_s) {
         if hk.win {
@@ -443,8 +447,29 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 return LRESULT(1);
             }
         }
+
+        if HOOK_WIN_EMOJI.load(Ordering::Relaxed)
+            && is_win_emoji_vk(vk)
+            && modifiers_match(ParsedHotkey {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                win: true,
+                vk,
+            })
+        {
+            suppress_win_start_menu();
+            let hwnd = HWND(MSG_HWND.load(Ordering::Relaxed) as *mut c_void);
+            let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY_EMOJI, WPARAM(0), LPARAM(0));
+            return LRESULT(1);
+        }
     }
     CallNextHookEx(None, code, wparam, lparam)
+}
+
+fn is_win_emoji_vk(vk: u32) -> bool {
+    // VK_OEM_PERIOD (Win+.) and VK_OEM_1 (Win+;) both open Windows 11 Emoji panel
+    vk == 0xBE || vk == 0xBA
 }
 
 unsafe fn key_down(vk: VIRTUAL_KEY) -> bool {
@@ -661,6 +686,12 @@ mod tests {
 
         let alt_dot = ParsedHotkey::parse("Alt+Period").unwrap();
         assert!(alt_dot.alt && alt_dot.vk == 0xBE);
+
+        let win_semi = ParsedHotkey::parse("Win+;").unwrap();
+        assert!(win_semi.win && win_semi.vk == 0xBA);
+        assert!(is_win_emoji_vk(0xBE));
+        assert!(is_win_emoji_vk(0xBA));
+        assert!(!is_win_emoji_vk('V' as u32));
 
         let cs_v = ParsedHotkey::parse("Ctrl+Shift+V").unwrap();
         assert!(cs_v.ctrl && cs_v.shift && cs_v.vk == 'V' as u32);
