@@ -256,7 +256,6 @@ impl DCompPresenter {
         let swap_chain = factory.CreateSwapChainForComposition(&device, &desc, None)?;
         let swap_chain2: IDXGISwapChain2 = swap_chain.cast()?;
         swap_chain2.SetMaximumFrameLatency(1)?;
-        let frame_waitable = swap_chain2.GetFrameLatencyWaitableObject();
 
         let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
         let target = composition.CreateTargetForHwnd(hwnd, true)?;
@@ -264,6 +263,9 @@ impl DCompPresenter {
         visual.SetContent(&swap_chain)?;
         target.SetRoot(&visual)?;
         composition.Commit()?;
+
+        // Acquire waitable handle AFTER all fallible calls so partial init can never leak it
+        let frame_waitable = swap_chain2.GetFrameLatencyWaitableObject();
 
         Ok(Self {
             _device: device,

@@ -45,13 +45,13 @@ fn precise_sleep(ms: u32) {
 
 /// Restores focus to `prev_hwnd` and synthesizes a clean `Ctrl+V` keystroke.
 /// Returns `false` (leaving the item safely in the clipboard) if focus cannot be confirmed
-/// on `prev_hwnd` or if the clipboard changed while waiting.
-pub fn paste_into_window(prev_hwnd_raw: isize) -> bool {
+/// on `prev_hwnd`, if interfering modifiers remain held, or if the clipboard sequence
+/// changed from `expected_seq` while waiting.
+pub fn paste_into_window(prev_hwnd_raw: isize, expected_seq: u32) -> bool {
     if prev_hwnd_raw == 0 {
         return false;
     }
     let target = HWND(prev_hwnd_raw as *mut c_void);
-    let expected_seq = unsafe { GetClipboardSequenceNumber() };
 
     let already_fg = unsafe {
         if !IsWindow(Some(target)).as_bool() {
@@ -80,12 +80,17 @@ pub fn paste_into_window(prev_hwnd_raw: isize) -> bool {
         precise_sleep(3);
     }
 
+    if any_interfering_modifier_down() {
+        return false;
+    }
+
     // Tiny settle window so the target app's message loop finishes WM_ACTIVATE before Ctrl+V
     precise_sleep(5);
 
-    // Re-verify target window focus and clipboard sequence right before synthesizing Ctrl+V
+    // Re-verify target window focus, modifiers, and clipboard sequence right before synthesizing Ctrl+V
     let safe_to_paste = unsafe {
-        IsWindow(Some(target)).as_bool()
+        !any_interfering_modifier_down()
+            && IsWindow(Some(target)).as_bool()
             && GetForegroundWindow() == target
             && GetClipboardSequenceNumber() == expected_seq
     };

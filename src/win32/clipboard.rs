@@ -44,22 +44,24 @@ impl SelfWriteGuard {
         Self { committed: false }
     }
 
-    fn finish(mut self, succeeded: bool) {
-        if succeeded {
-            let seq = unsafe { GetClipboardSequenceNumber() };
-            LAST_SELF_SEQ.store(seq, Ordering::SeqCst);
-            HAS_SELF_SEQ.store(true, Ordering::SeqCst);
-            self.committed = true;
-        }
+    /// Must be called while we still hold the clipboard lock (before `CloseClipboard`),
+    /// so no external process can change the clipboard sequence number in between.
+    fn record_written_sequence(&mut self) -> u32 {
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        LAST_SELF_SEQ.store(seq, Ordering::SeqCst);
+        HAS_SELF_SEQ.store(true, Ordering::SeqCst);
+        self.committed = true;
+        seq
+    }
+
+    fn finish(self) {
         SELF_WRITE_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 
 impl Drop for SelfWriteGuard {
     fn drop(&mut self) {
-        if !self.committed {
-            SELF_WRITE_ACTIVE.store(false, Ordering::SeqCst);
-        }
+        SELF_WRITE_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 
@@ -87,46 +89,51 @@ pub fn read_clipboard(ignore_passwords: bool, excluded_apps: &[String]) -> Optio
         return None;
     }
 
-    let (exe, friendly_app) = clipboard_source_app_info();
-    if exe.eq_ignore_ascii_case("sparkclip.exe") || is_app_excluded(&exe, excluded_apps) {
-        return None;
-    }
-
     if !open_clipboard_with_retry(service_hwnd()) {
         return None;
     }
 
+    // Re-check suppression and inspect clipboard owner WHILE holding the clipboard lock
+    // so owner + privacy markers + payload all belong to the exact same clipboard snapshot.
     let result = unsafe {
-        if ignore_passwords && is_open_clipboard_sensitive() {
+        if is_self_capture_suppressed() {
             None
-        } else if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
-            read_hdrop().map(|paths| ClipboardPayload::Files {
-                paths,
-                source_app: friendly_app.clone(),
-            })
-        } else if IsClipboardFormatAvailable(CF_DIBV5.0 as u32).is_ok() {
-            read_global_bytes(CF_DIBV5.0 as u32).map(|bytes| ClipboardPayload::Dib {
-                bytes,
-                source_app: friendly_app.clone(),
-            })
-        } else if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() {
-            read_global_bytes(CF_DIB.0 as u32).map(|bytes| ClipboardPayload::Dib {
-                bytes,
-                source_app: friendly_app.clone(),
-            })
-        } else if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
-            read_unicode_text().and_then(|text| {
-                if text.trim().is_empty() {
-                    None
-                } else {
-                    Some(ClipboardPayload::Text {
-                        text,
-                        source_app: friendly_app,
-                    })
-                }
-            })
         } else {
-            None
+            let (exe, friendly_app) = clipboard_source_app_info();
+            if exe.eq_ignore_ascii_case("sparkclip.exe")
+                || is_app_excluded(&exe, excluded_apps)
+                || (ignore_passwords && is_open_clipboard_sensitive())
+            {
+                None
+            } else if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+                read_hdrop().map(|paths| ClipboardPayload::Files {
+                    paths,
+                    source_app: friendly_app.clone(),
+                })
+            } else if IsClipboardFormatAvailable(CF_DIBV5.0 as u32).is_ok() {
+                read_global_bytes(CF_DIBV5.0 as u32).map(|bytes| ClipboardPayload::Dib {
+                    bytes,
+                    source_app: friendly_app.clone(),
+                })
+            } else if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() {
+                read_global_bytes(CF_DIB.0 as u32).map(|bytes| ClipboardPayload::Dib {
+                    bytes,
+                    source_app: friendly_app.clone(),
+                })
+            } else if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+                read_unicode_text().and_then(|text| {
+                    if text.trim().is_empty() {
+                        None
+                    } else {
+                        Some(ClipboardPayload::Text {
+                            text,
+                            source_app: friendly_app,
+                        })
+                    }
+                })
+            } else {
+                None
+            }
         }
     };
 
@@ -215,15 +222,14 @@ unsafe fn read_hdrop() -> Option<Vec<String>> {
     }
 }
 
-pub fn write_text(text: &str) -> bool {
-    let guard = SelfWriteGuard::begin();
+pub fn write_text(text: &str) -> Option<u32> {
     if !open_clipboard_with_retry(service_hwnd()) {
-        guard.finish(false);
-        return false;
+        return None;
     }
-    let ok = unsafe {
+    let mut guard = SelfWriteGuard::begin();
+    let seq = unsafe {
         if EmptyClipboard().is_err() {
-            false
+            None
         } else {
             let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_len = wide.len() * std::mem::size_of::<u16>();
@@ -234,36 +240,35 @@ pub fn write_text(text: &str) -> bool {
                         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                         let _ = GlobalUnlock(hmem);
                         if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
-                            true
+                            Some(guard.record_written_sequence())
                         } else {
                             let _ = GlobalFree(Some(hmem));
-                            false
+                            None
                         }
                     } else {
                         let _ = GlobalFree(Some(hmem));
-                        false
+                        None
                     }
                 }
-                Err(_) => false,
+                Err(_) => None,
             }
         }
     };
     unsafe {
         let _ = CloseClipboard();
     }
-    guard.finish(ok);
-    ok
+    guard.finish();
+    seq
 }
 
-pub fn write_dib(dib: &[u8]) -> bool {
-    let guard = SelfWriteGuard::begin();
+pub fn write_dib(dib: &[u8]) -> Option<u32> {
     if !open_clipboard_with_retry(service_hwnd()) {
-        guard.finish(false);
-        return false;
+        return None;
     }
-    let ok = unsafe {
+    let mut guard = SelfWriteGuard::begin();
+    let seq = unsafe {
         if EmptyClipboard().is_err() {
-            false
+            None
         } else {
             match GlobalAlloc(GMEM_MOVEABLE, dib.len()) {
                 Ok(hmem) => {
@@ -272,39 +277,38 @@ pub fn write_dib(dib: &[u8]) -> bool {
                         std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
                         let _ = GlobalUnlock(hmem);
                         if SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
-                            true
+                            Some(guard.record_written_sequence())
                         } else {
                             let _ = GlobalFree(Some(hmem));
-                            false
+                            None
                         }
                     } else {
                         let _ = GlobalFree(Some(hmem));
-                        false
+                        None
                     }
                 }
-                Err(_) => false,
+                Err(_) => None,
             }
         }
     };
     unsafe {
         let _ = CloseClipboard();
     }
-    guard.finish(ok);
-    ok
+    guard.finish();
+    seq
 }
 
-pub fn write_files(paths: &[String]) -> bool {
+pub fn write_files(paths: &[String]) -> Option<u32> {
     if paths.is_empty() {
-        return false;
+        return None;
     }
-    let guard = SelfWriteGuard::begin();
     if !open_clipboard_with_retry(service_hwnd()) {
-        guard.finish(false);
-        return false;
+        return None;
     }
-    let ok = unsafe {
+    let mut guard = SelfWriteGuard::begin();
+    let seq = unsafe {
         if EmptyClipboard().is_err() {
-            false
+            None
         } else {
             let mut wide_list: Vec<u16> = Vec::new();
             for p in paths {
@@ -337,25 +341,25 @@ pub fn write_files(paths: &[String]) -> bool {
                         );
                         let _ = GlobalUnlock(hmem);
                         if SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
-                            true
+                            Some(guard.record_written_sequence())
                         } else {
                             let _ = GlobalFree(Some(hmem));
-                            false
+                            None
                         }
                     } else {
                         let _ = GlobalFree(Some(hmem));
-                        false
+                        None
                     }
                 }
-                Err(_) => false,
+                Err(_) => None,
             }
         }
     };
     unsafe {
         let _ = CloseClipboard();
     }
-    guard.finish(ok);
-    ok
+    guard.finish();
+    seq
 }
 
 #[cfg(test)]

@@ -163,30 +163,42 @@ fn normalize_dir_for_compare(p: &str) -> String {
     p.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase()
 }
 
+fn is_msi_dir_match(cur_dir: &str, install_dir: Option<&str>, default_msi_dir: Option<&str>) -> bool {
+    let cur = normalize_dir_for_compare(cur_dir);
+    if let Some(dir) = install_dir {
+        return cur == normalize_dir_for_compare(dir);
+    }
+    // Backwards compatibility with v0.1.3 MSI (before InstallDir was written):
+    // only treat the default per-user MSI directory as MSI, never an arbitrary portable folder.
+    if let Some(def) = default_msi_dir {
+        return cur == normalize_dir_for_compare(def);
+    }
+    false
+}
+
 pub fn is_installed_via_msi() -> bool {
     let subkey = w!("Software\\SparkClip\\Install");
     let installed = read_reg_dword(HKEY_CURRENT_USER, subkey, w!("MsiInstalled")) == Some(1);
     if !installed {
         return false;
     }
-    if let Some(install_dir) = read_reg_sz(HKEY_CURRENT_USER, subkey, w!("InstallDir")) {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(cur_dir) = exe.parent()
-        {
-            return normalize_dir_for_compare(&cur_dir.to_string_lossy())
-                == normalize_dir_for_compare(&install_dir);
-        }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(cur_dir) = exe.parent() else {
+        return false;
+    };
+    if cur_dir.join("unins000.exe").is_file() {
         return false;
     }
-    // Backwards compatibility with v0.1.3 MSI installs (before InstallDir was written):
-    // ensure we aren't running inside an Inno Setup directory.
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(cur_dir) = exe.parent()
-        && cur_dir.join("unins000.exe").is_file()
-    {
-        return false;
-    }
-    true
+    let install_dir = read_reg_sz(HKEY_CURRENT_USER, subkey, w!("InstallDir"));
+    let default_dir = std::env::var_os("LOCALAPPDATA")
+        .map(|base| Path::new(&base).join("Programs").join("SparkClip").to_string_lossy().to_string());
+    is_msi_dir_match(
+        &cur_dir.to_string_lossy(),
+        install_dir.as_deref(),
+        default_dir.as_deref(),
+    )
 }
 
 fn read_reg_sz(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<String> {
@@ -633,5 +645,27 @@ mod tests {
             normalize_dir_for_compare(r"C:\Users\Test\AppData\Local\Programs\SparkClip\"),
             normalize_dir_for_compare(r"c:\users\test\appdata\local\programs\sparkclip")
         );
+        // Explicit InstallDir matches exact folder and rejects portable Downloads folder
+        assert!(is_msi_dir_match(
+            r"D:\Apps\SparkClip",
+            Some(r"D:\Apps\SparkClip\"),
+            Some(r"C:\Users\Test\AppData\Local\Programs\SparkClip")
+        ));
+        assert!(!is_msi_dir_match(
+            r"C:\Users\Test\Downloads\sparkclip",
+            Some(r"D:\Apps\SparkClip\"),
+            Some(r"C:\Users\Test\AppData\Local\Programs\SparkClip")
+        ));
+        // v0.1.3 fallback (InstallDir absent): matches default MSI folder, rejects portable folder
+        assert!(is_msi_dir_match(
+            r"C:\Users\Test\AppData\Local\Programs\SparkClip",
+            None,
+            Some(r"C:\Users\Test\AppData\Local\Programs\SparkClip")
+        ));
+        assert!(!is_msi_dir_match(
+            r"C:\Users\Test\Downloads\sparkclip",
+            None,
+            Some(r"C:\Users\Test\AppData\Local\Programs\SparkClip")
+        ));
     }
 }

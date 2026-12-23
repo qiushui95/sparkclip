@@ -1,6 +1,6 @@
 use crate::win32::system::to_wide;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -52,7 +52,7 @@ const MENU_QUIT: usize = 1005;
 
 #[derive(Debug, Clone)]
 pub enum ServiceEvent {
-    ClipboardChanged,
+    ClipboardChanged(u64),
     OpenClipboard,
     OpenEmoji,
     PausedChanged(bool),
@@ -177,8 +177,11 @@ static CURRENT_KEYS: std::sync::Mutex<(String, String, bool)> =
     std::sync::Mutex::new((String::new(), String::new(), true));
 
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static CAPTURE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static HOOK_MAIN_HELD: AtomicBool = AtomicBool::new(false);
-static HOOK_EMOJI_HELD: AtomicBool = AtomicBool::new(false);
+static HOOK_EMOJI_CUSTOM_HELD: AtomicBool = AtomicBool::new(false);
+static HOOK_WIN_DOT_HELD: AtomicBool = AtomicBool::new(false);
+static HOOK_WIN_SEMI_HELD: AtomicBool = AtomicBool::new(false);
 
 pub fn service_hwnd() -> Option<HWND> {
     let raw = MSG_HWND.load(Ordering::Relaxed);
@@ -193,8 +196,15 @@ pub fn is_recording_paused() -> bool {
     TRAY_PAUSED.load(Ordering::SeqCst)
 }
 
+pub fn current_capture_epoch() -> u64 {
+    CAPTURE_EPOCH.load(Ordering::SeqCst)
+}
+
 pub fn set_recording_paused(paused: bool) {
-    TRAY_PAUSED.store(paused, Ordering::SeqCst);
+    let prev = TRAY_PAUSED.swap(paused, Ordering::SeqCst);
+    if prev != paused {
+        CAPTURE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 pub struct SingleInstanceGuard {
@@ -416,6 +426,10 @@ unsafe fn apply_hotkeys(hwnd: HWND, ll_hook: &mut Option<HHOOK>) {
     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_EMOJI);
     HOOK_MAIN_KEY.store(0, Ordering::SeqCst);
     HOOK_EMOJI_KEY.store(0, Ordering::SeqCst);
+    HOOK_MAIN_HELD.store(false, Ordering::SeqCst);
+    HOOK_EMOJI_CUSTOM_HELD.store(false, Ordering::SeqCst);
+    HOOK_WIN_DOT_HELD.store(false, Ordering::SeqCst);
+    HOOK_WIN_SEMI_HELD.store(false, Ordering::SeqCst);
 
     let (main_s, emoji_s, replace_win_emoji) = CURRENT_KEYS
         .lock()
@@ -466,10 +480,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             }
             let emoji_bits = HOOK_EMOJI_KEY.load(Ordering::Relaxed);
             if let Some(hk) = ParsedHotkey::unpack_u32(emoji_bits) && vk == hk.vk {
-                HOOK_EMOJI_HELD.store(false, Ordering::Relaxed);
+                HOOK_EMOJI_CUSTOM_HELD.store(false, Ordering::Relaxed);
             }
-            if is_win_emoji_vk(vk) {
-                HOOK_EMOJI_HELD.store(false, Ordering::Relaxed);
+            if vk == 0xBE {
+                HOOK_WIN_DOT_HELD.store(false, Ordering::Relaxed);
+            } else if vk == 0xBA {
+                HOOK_WIN_SEMI_HELD.store(false, Ordering::Relaxed);
             }
         } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             let main_bits = HOOK_MAIN_KEY.load(Ordering::Relaxed);
@@ -490,7 +506,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 && vk == hk.vk
                 && modifiers_match(hk)
             {
-                if !HOOK_EMOJI_HELD.swap(true, Ordering::Relaxed) {
+                if !HOOK_EMOJI_CUSTOM_HELD.swap(true, Ordering::Relaxed) {
                     suppress_win_start_menu();
                     let hwnd = HWND(MSG_HWND.load(Ordering::Relaxed) as *mut c_void);
                     let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY_EMOJI, WPARAM(0), LPARAM(0));
@@ -508,7 +524,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     vk,
                 })
             {
-                if !HOOK_EMOJI_HELD.swap(true, Ordering::Relaxed) {
+                let held = if vk == 0xBE {
+                    &HOOK_WIN_DOT_HELD
+                } else {
+                    &HOOK_WIN_SEMI_HELD
+                };
+                if !held.swap(true, Ordering::Relaxed) {
                     suppress_win_start_menu();
                     let hwnd = HWND(MSG_HWND.load(Ordering::Relaxed) as *mut c_void);
                     let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY_EMOJI, WPARAM(0), LPARAM(0));
@@ -564,9 +585,13 @@ unsafe fn suppress_win_start_menu() {
 
 unsafe fn make_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let icon = LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::dangling::<u16>()))
-        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-        .unwrap_or_default();
+    // MAKEINTRESOURCEW(1): winresource embeds the app icon at ordinal 1 (must NOT use dangling::<u16>() which is 2!)
+    let icon = LoadIconW(
+        Some(hinst.into()),
+        PCWSTR(std::ptr::without_provenance::<u16>(1)),
+    )
+    .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+    .unwrap_or_default();
 
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -670,7 +695,8 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_CLIPBOARDUPDATE => {
             if !TRAY_PAUSED.load(Ordering::SeqCst) {
-                emit(ServiceEvent::ClipboardChanged);
+                let epoch = CAPTURE_EPOCH.load(Ordering::SeqCst);
+                emit(ServiceEvent::ClipboardChanged(epoch));
             }
             LRESULT(0)
         }
@@ -717,6 +743,7 @@ unsafe extern "system" fn wnd_proc(
                 MENU_PAUSE => {
                     let next = !TRAY_PAUSED.load(Ordering::SeqCst);
                     TRAY_PAUSED.store(next, Ordering::SeqCst);
+                    CAPTURE_EPOCH.fetch_add(1, Ordering::SeqCst);
                     modify_tray_icon(hwnd);
                     emit(ServiceEvent::PausedChanged(next));
                 }
@@ -764,5 +791,22 @@ mod tests {
         assert!(cs_v.ctrl && cs_v.shift && cs_v.vk == 'V' as u32);
 
         assert!(ParsedHotkey::parse("V").is_none());
+    }
+
+    #[test]
+    fn tray_icon_ordinal_is_strictly_one() {
+        assert_eq!(std::ptr::without_provenance::<u16>(1) as usize, 1);
+    }
+
+    #[test]
+    fn pause_toggle_advances_capture_epoch() {
+        set_recording_paused(false);
+        let e0 = current_capture_epoch();
+        set_recording_paused(true);
+        let e1 = current_capture_epoch();
+        assert!(e1 > e0);
+        set_recording_paused(false);
+        let e2 = current_capture_epoch();
+        assert!(e2 > e1);
     }
 }
