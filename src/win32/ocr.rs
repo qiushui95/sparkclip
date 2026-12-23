@@ -51,9 +51,17 @@ pub fn preprocess_for_ocr(png_path: &Path) -> Result<Vec<u8>, String> {
         }
     }
 
-    if rgba.width() < 1200 && rgba.height() < 1200 {
-        let nw = (rgba.width() * 2).min(2400);
-        let nh = (rgba.height() * 2).min(2400);
+    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).clamp(1000, 4096);
+    if rgba.width() > max_dim || rgba.height() > max_dim {
+        let scale = (max_dim as f64 / rgba.width() as f64)
+            .min(max_dim as f64 / rgba.height() as f64);
+        let nw = ((rgba.width() as f64 * scale).round() as u32).max(1);
+        let nh = ((rgba.height() as f64 * scale).round() as u32).max(1);
+        rgba = image::imageops::resize(&rgba, nw, nh, FilterType::Triangle);
+    } else if rgba.width() < 1200 && rgba.height() < 1200 {
+        let cap = max_dim.min(2400);
+        let nw = (rgba.width() * 2).min(cap);
+        let nh = (rgba.height() * 2).min(cap);
         rgba = image::imageops::resize(&rgba, nw, nh, FilterType::CatmullRom);
     }
 
@@ -68,14 +76,13 @@ fn extract_result_text(result: &OcrResult) -> String {
     if let Ok(lines) = result.Lines() {
         let count = lines.Size().unwrap_or(0);
         for i in 0..count {
-            if let Ok(line) = lines.GetAt(i) {
-                if let Ok(txt) = line.Text() {
+            if let Ok(line) = lines.GetAt(i)
+                && let Ok(txt) = line.Text() {
                     let s = txt.to_string();
                     if !s.trim().is_empty() {
                         lines_out.push(s);
                     }
                 }
-            }
         }
     }
 
@@ -91,7 +98,7 @@ fn extract_result_text(result: &OcrResult) -> String {
 }
 
 fn is_cyrillic(c: char) -> bool {
-    matches!(c as u32, 0x0400..=0x04FF | 0x0500..=0x052F)
+    matches!(c as u32, 0x0400..=0x052F)
 }
 
 fn is_latin(c: char) -> bool {
@@ -198,44 +205,50 @@ fn recognize_best_language(bitmap: &SoftwareBitmap) -> Result<String, String> {
                 .next()
                 .unwrap_or(&tag)
                 .to_ascii_lowercase();
-            if !seen_scripts.contains(&bucket) {
-                if let Ok(eng) = OcrEngine::TryCreateFromLanguage(&lang) {
+            if !seen_scripts.contains(&bucket)
+                && let Ok(eng) = OcrEngine::TryCreateFromLanguage(&lang) {
                     seen_scripts.push(bucket);
                     engines.push(eng);
                     if engines.len() >= 3 {
                         break;
                     }
                 }
-            }
         }
     }
 
-    if engines.is_empty() {
-        if let Ok(eng) = OcrEngine::TryCreateFromUserProfileLanguages() {
+    if engines.is_empty()
+        && let Ok(eng) = OcrEngine::TryCreateFromUserProfileLanguages() {
             engines.push(eng);
         }
-    }
 
     if engines.is_empty() {
         return Err("no_language_pack".to_string());
     }
 
     let mut best: Option<(i64, String)> = None;
+    let mut succeeded_any = false;
     for eng in engines {
-        if let Ok(op) = eng.RecognizeAsync(bitmap) {
-            if let Ok(res) = op.join() {
-                let text = extract_result_text(&res);
-                if !text.is_empty() {
-                    let s = score_ocr_readability(&text);
-                    if best.as_ref().is_none_or(|(prev_s, _)| s > *prev_s) {
-                        best = Some((s, text));
-                    }
+        if let Ok(op) = eng.RecognizeAsync(bitmap)
+            && let Ok(res) = op.join()
+        {
+            succeeded_any = true;
+            let text = extract_result_text(&res);
+            if !text.is_empty() {
+                let s = score_ocr_readability(&text);
+                if best.as_ref().is_none_or(|(prev_s, _)| s > *prev_s) {
+                    best = Some((s, text));
                 }
             }
         }
     }
 
-    best.map(|(_, t)| t).ok_or_else(|| "no_text".to_string())
+    if let Some((_, t)) = best {
+        Ok(t)
+    } else if succeeded_any {
+        Err("no_text".to_string())
+    } else {
+        Err("ocr_failed".to_string())
+    }
 }
 
 fn recognize_bytes_inner(bytes: &[u8]) -> Result<String, String> {

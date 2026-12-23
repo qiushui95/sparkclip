@@ -1,32 +1,66 @@
-use crate::win32::privacy::{foreground_app_info, is_app_excluded, is_open_clipboard_sensitive};
+use crate::win32::privacy::{
+    clipboard_source_app_info, is_app_excluded, is_open_clipboard_sensitive,
+};
+use crate::win32::service::service_hwnd;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 
-static IGNORE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-static START_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// Tracks SparkClip's own clipboard writes precisely via Windows clipboard sequence number
+/// (never suppresses the first user copy after startup or subsequent external copies).
+static SELF_WRITE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HAS_SELF_SEQ: AtomicBool = AtomicBool::new(false);
+static LAST_SELF_SEQ: AtomicU32 = AtomicU32::new(0);
 
-fn now_ms() -> u64 {
-    START_EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis() as u64
-}
-
-pub fn suppress_self_capture_for(ms: u64) {
-    IGNORE_UNTIL_MS.store(now_ms().saturating_add(ms), Ordering::SeqCst);
+fn should_suppress_sequence(active: bool, has_seq: bool, last_seq: u32, current_seq: u32) -> bool {
+    active || (has_seq && current_seq == last_seq)
 }
 
 pub fn is_self_capture_suppressed() -> bool {
-    now_ms() <= IGNORE_UNTIL_MS.load(Ordering::SeqCst)
+    let cur = unsafe { GetClipboardSequenceNumber() };
+    should_suppress_sequence(
+        SELF_WRITE_ACTIVE.load(Ordering::SeqCst),
+        HAS_SELF_SEQ.load(Ordering::SeqCst),
+        LAST_SELF_SEQ.load(Ordering::SeqCst),
+        cur,
+    )
+}
+
+struct SelfWriteGuard {
+    committed: bool,
+}
+
+impl SelfWriteGuard {
+    fn begin() -> Self {
+        SELF_WRITE_ACTIVE.store(true, Ordering::SeqCst);
+        Self { committed: false }
+    }
+
+    fn finish(mut self, succeeded: bool) {
+        if succeeded {
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            LAST_SELF_SEQ.store(seq, Ordering::SeqCst);
+            HAS_SELF_SEQ.store(true, Ordering::SeqCst);
+            self.committed = true;
+        }
+        SELF_WRITE_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for SelfWriteGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            SELF_WRITE_ACTIVE.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -53,12 +87,12 @@ pub fn read_clipboard(ignore_passwords: bool, excluded_apps: &[String]) -> Optio
         return None;
     }
 
-    let (exe, friendly_app) = foreground_app_info();
+    let (exe, friendly_app) = clipboard_source_app_info();
     if exe.eq_ignore_ascii_case("sparkclip.exe") || is_app_excluded(&exe, excluded_apps) {
         return None;
     }
 
-    if !open_clipboard_with_retry(None) {
+    if !open_clipboard_with_retry(service_hwnd()) {
         return None;
     }
 
@@ -119,11 +153,13 @@ pub fn read_text_simple() -> Option<String> {
     out
 }
 
+const MAX_CLIPBOARD_DIB_BYTES: usize = 64 * 1024 * 1024;
+
 unsafe fn read_global_bytes(format: u32) -> Option<Vec<u8>> {
     let handle = GetClipboardData(format).ok()?;
     let hmem = HGLOBAL(handle.0);
     let size = GlobalSize(hmem);
-    if size == 0 {
+    if size == 0 || size > MAX_CLIPBOARD_DIB_BYTES {
         return None;
     }
     let ptr = GlobalLock(hmem) as *const u8;
@@ -180,58 +216,80 @@ unsafe fn read_hdrop() -> Option<Vec<String>> {
 }
 
 pub fn write_text(text: &str) -> bool {
-    suppress_self_capture_for(500);
-    if !open_clipboard_with_retry(None) {
+    let guard = SelfWriteGuard::begin();
+    if !open_clipboard_with_retry(service_hwnd()) {
+        guard.finish(false);
         return false;
     }
     let ok = unsafe {
-        let _ = EmptyClipboard();
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let byte_len = wide.len() * std::mem::size_of::<u16>();
-        match GlobalAlloc(GMEM_MOVEABLE, byte_len) {
-            Ok(hmem) => {
-                let ptr = GlobalLock(hmem) as *mut u16;
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                    let _ = GlobalUnlock(hmem);
-                    SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok()
-                } else {
-                    false
+        if EmptyClipboard().is_err() {
+            false
+        } else {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_len = wide.len() * std::mem::size_of::<u16>();
+            match GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+                Ok(hmem) => {
+                    let ptr = GlobalLock(hmem) as *mut u16;
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                        let _ = GlobalUnlock(hmem);
+                        if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
+                            true
+                        } else {
+                            let _ = GlobalFree(Some(hmem));
+                            false
+                        }
+                    } else {
+                        let _ = GlobalFree(Some(hmem));
+                        false
+                    }
                 }
+                Err(_) => false,
             }
-            Err(_) => false,
         }
     };
     unsafe {
         let _ = CloseClipboard();
     }
+    guard.finish(ok);
     ok
 }
 
 pub fn write_dib(dib: &[u8]) -> bool {
-    suppress_self_capture_for(500);
-    if !open_clipboard_with_retry(None) {
+    let guard = SelfWriteGuard::begin();
+    if !open_clipboard_with_retry(service_hwnd()) {
+        guard.finish(false);
         return false;
     }
     let ok = unsafe {
-        let _ = EmptyClipboard();
-        match GlobalAlloc(GMEM_MOVEABLE, dib.len()) {
-            Ok(hmem) => {
-                let ptr = GlobalLock(hmem) as *mut u8;
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
-                    let _ = GlobalUnlock(hmem);
-                    SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))).is_ok()
-                } else {
-                    false
+        if EmptyClipboard().is_err() {
+            false
+        } else {
+            match GlobalAlloc(GMEM_MOVEABLE, dib.len()) {
+                Ok(hmem) => {
+                    let ptr = GlobalLock(hmem) as *mut u8;
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+                        let _ = GlobalUnlock(hmem);
+                        if SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
+                            true
+                        } else {
+                            let _ = GlobalFree(Some(hmem));
+                            false
+                        }
+                    } else {
+                        let _ = GlobalFree(Some(hmem));
+                        false
+                    }
                 }
+                Err(_) => false,
             }
-            Err(_) => false,
         }
     };
     unsafe {
         let _ = CloseClipboard();
     }
+    guard.finish(ok);
     ok
 }
 
@@ -239,52 +297,80 @@ pub fn write_files(paths: &[String]) -> bool {
     if paths.is_empty() {
         return false;
     }
-    suppress_self_capture_for(500);
-    if !open_clipboard_with_retry(None) {
+    let guard = SelfWriteGuard::begin();
+    if !open_clipboard_with_retry(service_hwnd()) {
+        guard.finish(false);
         return false;
     }
     let ok = unsafe {
-        let _ = EmptyClipboard();
-        let mut wide_list: Vec<u16> = Vec::new();
-        for p in paths {
-            wide_list.extend(p.encode_utf16());
-            wide_list.push(0);
-        }
-        wide_list.push(0); // double-null terminator
-
-        let header_size = std::mem::size_of::<DROPFILES>();
-        let total_bytes = header_size + wide_list.len() * std::mem::size_of::<u16>();
-
-        match GlobalAlloc(GMEM_MOVEABLE, total_bytes) {
-            Ok(hmem) => {
-                let ptr = GlobalLock(hmem) as *mut u8;
-                if !ptr.is_null() {
-                    let drop = DROPFILES {
-                        pFiles: header_size as u32,
-                        fWide: windows::core::BOOL(1),
-                        ..Default::default()
-                    };
-                    std::ptr::copy_nonoverlapping(
-                        &drop as *const DROPFILES as *const u8,
-                        ptr,
-                        header_size,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        wide_list.as_ptr() as *const u8,
-                        ptr.add(header_size) as *mut c_void as *mut u8,
-                        wide_list.len() * std::mem::size_of::<u16>(),
-                    );
-                    let _ = GlobalUnlock(hmem);
-                    SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))).is_ok()
-                } else {
-                    false
-                }
+        if EmptyClipboard().is_err() {
+            false
+        } else {
+            let mut wide_list: Vec<u16> = Vec::new();
+            for p in paths {
+                wide_list.extend(p.encode_utf16());
+                wide_list.push(0);
             }
-            Err(_) => false,
+            wide_list.push(0); // double-null terminator
+
+            let header_size = std::mem::size_of::<DROPFILES>();
+            let total_bytes = header_size + wide_list.len() * std::mem::size_of::<u16>();
+
+            match GlobalAlloc(GMEM_MOVEABLE, total_bytes) {
+                Ok(hmem) => {
+                    let ptr = GlobalLock(hmem) as *mut u8;
+                    if !ptr.is_null() {
+                        let drop = DROPFILES {
+                            pFiles: header_size as u32,
+                            fWide: windows::core::BOOL(1),
+                            ..Default::default()
+                        };
+                        std::ptr::copy_nonoverlapping(
+                            &drop as *const DROPFILES as *const u8,
+                            ptr,
+                            header_size,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            wide_list.as_ptr() as *const u8,
+                            ptr.add(header_size) as *mut c_void as *mut u8,
+                            wide_list.len() * std::mem::size_of::<u16>(),
+                        );
+                        let _ = GlobalUnlock(hmem);
+                        if SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
+                            true
+                        } else {
+                            let _ = GlobalFree(Some(hmem));
+                            false
+                        }
+                    } else {
+                        let _ = GlobalFree(Some(hmem));
+                        false
+                    }
+                }
+                Err(_) => false,
+            }
         }
     };
     unsafe {
         let _ = CloseClipboard();
     }
+    guard.finish(ok);
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_suppression_never_drops_first_copy_or_external_copies() {
+        // Fresh startup: no self-write yet, even if sequence is 0
+        assert!(!should_suppress_sequence(false, false, 0, 0));
+        // Mid-write: suppressed
+        assert!(should_suppress_sequence(true, false, 0, 12));
+        // Exact self-write sequence: suppressed
+        assert!(should_suppress_sequence(false, true, 42, 42));
+        // Immediately following external copy (seq incremented): NOT suppressed
+        assert!(!should_suppress_sequence(false, true, 42, 43));
+    }
 }

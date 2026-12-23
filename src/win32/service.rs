@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
@@ -24,11 +24,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowsHookExW,
-    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, IDI_APPLICATION,
-    KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK,
+    IDI_APPLICATION, KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     WH_KEYBOARD_LL, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN, WNDCLASSW,
+    WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
 };
 
 const CLASS_NAME: PCWSTR = w!("SparkClipMsgWindow");
@@ -55,7 +55,7 @@ pub enum ServiceEvent {
     ClipboardChanged,
     OpenClipboard,
     OpenEmoji,
-    TogglePause,
+    PausedChanged(bool),
     ClearUnpinned,
     OpenSettings,
     Quit,
@@ -95,13 +95,11 @@ impl ParsedHotkey {
                         if ch.is_ascii_alphanumeric() {
                             vk = Some(ch as u32);
                         }
-                    } else if let Some(num) = other.strip_prefix('f') {
-                        if let Ok(n) = num.parse::<u32>() {
-                            if (1..=12).contains(&n) {
+                    } else if let Some(num) = other.strip_prefix('f')
+                        && let Ok(n) = num.parse::<u32>()
+                            && (1..=12).contains(&n) {
                                 vk = Some(0x6F + n); // VK_F1 = 0x70
                             }
-                        }
-                    }
                 }
             }
         }
@@ -178,8 +176,40 @@ static EVENT_TX: OnceLock<mpsc::Sender<ServiceEvent>> = OnceLock::new();
 static CURRENT_KEYS: std::sync::Mutex<(String, String, bool)> =
     std::sync::Mutex::new((String::new(), String::new(), true));
 
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static HOOK_MAIN_HELD: AtomicBool = AtomicBool::new(false);
+static HOOK_EMOJI_HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn service_hwnd() -> Option<HWND> {
+    let raw = MSG_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        None
+    } else {
+        Some(HWND(raw as *mut c_void))
+    }
+}
+
+pub fn is_recording_paused() -> bool {
+    TRAY_PAUSED.load(Ordering::SeqCst)
+}
+
+pub fn set_recording_paused(paused: bool) {
+    TRAY_PAUSED.store(paused, Ordering::SeqCst);
+}
+
 pub struct SingleInstanceGuard {
-    _handle: isize,
+    handle: isize,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.handle as *mut c_void));
+            }
+            self.handle = 0;
+        }
+    }
 }
 
 /// Ensures only one SparkClip instance runs. If another is already running, wakes it and returns None.
@@ -190,20 +220,20 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
             let wname = to_wide(&name);
             let handle = CreateMutexW(None, true, PCWSTR(wname.as_ptr())).ok()?;
             return Some(SingleInstanceGuard {
-                _handle: handle.0 as isize,
+                handle: handle.0 as isize,
             });
         }
         let handle = CreateMutexW(None, true, w!("Local\\SparkClip_SingleInstance_V1")).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(existing) = FindWindowW(CLASS_NAME, PCWSTR::null()) {
-                if !existing.0.is_null() {
+            let _ = CloseHandle(handle);
+            if let Ok(existing) = FindWindowW(CLASS_NAME, PCWSTR::null())
+                && !existing.0.is_null() {
                     let _ = PostMessageW(Some(existing), WM_APP_WAKE, WPARAM(0), LPARAM(0));
                 }
-            }
             return None;
         }
         Some(SingleInstanceGuard {
-            _handle: handle.0 as isize,
+            handle: handle.0 as isize,
         })
     }
 }
@@ -213,22 +243,22 @@ fn try_acquire_single_instance_raw() -> Result<SingleInstanceGuard, bool> {
         let handle = CreateMutexW(None, true, w!("Local\\SparkClip_SingleInstance_V1"))
             .map_err(|_| false)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
             return Err(true);
         }
         Ok(SingleInstanceGuard {
-            _handle: handle.0 as isize,
+            handle: handle.0 as isize,
         })
     }
 }
 
 pub fn request_existing_instance_quit() -> bool {
     unsafe {
-        if let Ok(existing) = FindWindowW(CLASS_NAME, PCWSTR::null()) {
-            if !existing.0.is_null() {
+        if let Ok(existing) = FindWindowW(CLASS_NAME, PCWSTR::null())
+            && !existing.0.is_null() {
                 let _ = PostMessageW(Some(existing), WM_APP_QUIT_APP, WPARAM(0), LPARAM(0));
                 return true;
             }
-        }
     }
     false
 }
@@ -355,6 +385,7 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
         return;
     }
 
+    WM_TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::SeqCst);
     let _ = AddClipboardFormatListener(hwnd);
     add_tray_icon(hwnd);
 
@@ -416,52 +447,74 @@ unsafe fn apply_hotkeys(hwnd: HWND, ll_hook: &mut Option<HHOOK>) {
         if let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
             *ll_hook = Some(h);
         }
-    } else if !needs_hook {
-        if let Some(h) = ll_hook.take() {
+    } else if !needs_hook
+        && let Some(h) = ll_hook.take() {
             let _ = UnhookWindowsHookEx(h);
         }
-    }
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
+    if code >= 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let vk = kb.vkCode;
+        let msg = wparam.0 as u32;
 
-        let main_bits = HOOK_MAIN_KEY.load(Ordering::Relaxed);
-        if let Some(hk) = ParsedHotkey::unpack_u32(main_bits) {
-            if vk == hk.vk && modifiers_match(hk) {
-                suppress_win_start_menu();
-                let hwnd = HWND(MSG_HWND.load(Ordering::Relaxed) as *mut c_void);
-                let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY_MAIN, WPARAM(0), LPARAM(0));
+        if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+            let main_bits = HOOK_MAIN_KEY.load(Ordering::Relaxed);
+            if let Some(hk) = ParsedHotkey::unpack_u32(main_bits) && vk == hk.vk {
+                HOOK_MAIN_HELD.store(false, Ordering::Relaxed);
+            }
+            let emoji_bits = HOOK_EMOJI_KEY.load(Ordering::Relaxed);
+            if let Some(hk) = ParsedHotkey::unpack_u32(emoji_bits) && vk == hk.vk {
+                HOOK_EMOJI_HELD.store(false, Ordering::Relaxed);
+            }
+            if is_win_emoji_vk(vk) {
+                HOOK_EMOJI_HELD.store(false, Ordering::Relaxed);
+            }
+        } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            let main_bits = HOOK_MAIN_KEY.load(Ordering::Relaxed);
+            if let Some(hk) = ParsedHotkey::unpack_u32(main_bits)
+                && vk == hk.vk
+                && modifiers_match(hk)
+            {
+                if !HOOK_MAIN_HELD.swap(true, Ordering::Relaxed) {
+                    suppress_win_start_menu();
+                    let hwnd = HWND(MSG_HWND.load(Ordering::Relaxed) as *mut c_void);
+                    let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY_MAIN, WPARAM(0), LPARAM(0));
+                }
                 return LRESULT(1);
             }
-        }
 
-        let emoji_bits = HOOK_EMOJI_KEY.load(Ordering::Relaxed);
-        if let Some(hk) = ParsedHotkey::unpack_u32(emoji_bits) {
-            if vk == hk.vk && modifiers_match(hk) {
-                suppress_win_start_menu();
-                let hwnd = HWND(MSG_HWND.load(Ordering::Relaxed) as *mut c_void);
-                let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY_EMOJI, WPARAM(0), LPARAM(0));
+            let emoji_bits = HOOK_EMOJI_KEY.load(Ordering::Relaxed);
+            if let Some(hk) = ParsedHotkey::unpack_u32(emoji_bits)
+                && vk == hk.vk
+                && modifiers_match(hk)
+            {
+                if !HOOK_EMOJI_HELD.swap(true, Ordering::Relaxed) {
+                    suppress_win_start_menu();
+                    let hwnd = HWND(MSG_HWND.load(Ordering::Relaxed) as *mut c_void);
+                    let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY_EMOJI, WPARAM(0), LPARAM(0));
+                }
                 return LRESULT(1);
             }
-        }
 
-        if HOOK_WIN_EMOJI.load(Ordering::Relaxed)
-            && is_win_emoji_vk(vk)
-            && modifiers_match(ParsedHotkey {
-                ctrl: false,
-                alt: false,
-                shift: false,
-                win: true,
-                vk,
-            })
-        {
-            suppress_win_start_menu();
-            let hwnd = HWND(MSG_HWND.load(Ordering::Relaxed) as *mut c_void);
-            let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY_EMOJI, WPARAM(0), LPARAM(0));
-            return LRESULT(1);
+            if HOOK_WIN_EMOJI.load(Ordering::Relaxed)
+                && is_win_emoji_vk(vk)
+                && modifiers_match(ParsedHotkey {
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                    win: true,
+                    vk,
+                })
+            {
+                if !HOOK_EMOJI_HELD.swap(true, Ordering::Relaxed) {
+                    suppress_win_start_menu();
+                    let hwnd = HWND(MSG_HWND.load(Ordering::Relaxed) as *mut c_void);
+                    let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY_EMOJI, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(1);
+            }
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -511,7 +564,7 @@ unsafe fn suppress_win_start_menu() {
 
 unsafe fn make_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let icon = LoadIconW(Some(hinst.into()), PCWSTR(1 as *const u16))
+    let icon = LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::dangling::<u16>()))
         .or_else(|_| LoadIconW(None, IDI_APPLICATION))
         .unwrap_or_default();
 
@@ -616,7 +669,9 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
-            emit(ServiceEvent::ClipboardChanged);
+            if !TRAY_PAUSED.load(Ordering::SeqCst) {
+                emit(ServiceEvent::ClipboardChanged);
+            }
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -659,7 +714,12 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
                 MENU_OPEN => emit(ServiceEvent::OpenClipboard),
-                MENU_PAUSE => emit(ServiceEvent::TogglePause),
+                MENU_PAUSE => {
+                    let next = !TRAY_PAUSED.load(Ordering::SeqCst);
+                    TRAY_PAUSED.store(next, Ordering::SeqCst);
+                    modify_tray_icon(hwnd);
+                    emit(ServiceEvent::PausedChanged(next));
+                }
                 MENU_CLEAR => emit(ServiceEvent::ClearUnpinned),
                 MENU_SETTINGS => emit(ServiceEvent::OpenSettings),
                 MENU_QUIT => emit(ServiceEvent::Quit),
@@ -671,7 +731,14 @@ unsafe extern "system" fn wnd_proc(
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let tb = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+            if tb != 0 && msg == tb {
+                add_tray_icon(hwnd);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 

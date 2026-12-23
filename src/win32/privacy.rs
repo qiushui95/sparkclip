@@ -1,9 +1,9 @@
 use std::path::Path;
 use std::sync::OnceLock;
 use windows::core::{w, PWSTR};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::DataExchange::{
-    GetClipboardData, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    GetClipboardData, GetClipboardOwner, IsClipboardFormatAvailable, RegisterClipboardFormatW,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Threading::{
@@ -46,8 +46,7 @@ pub unsafe fn is_open_clipboard_sensitive() -> bool {
         return true;
     }
     if fmts.can_include_history != 0 && IsClipboardFormatAvailable(fmts.can_include_history).is_ok()
-    {
-        if let Ok(handle) = GetClipboardData(fmts.can_include_history) {
+        && let Ok(handle) = GetClipboardData(fmts.can_include_history) {
             let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
             let sz = GlobalSize(hmem);
             if sz >= 4 {
@@ -61,39 +60,57 @@ pub unsafe fn is_open_clipboard_sensitive() -> bool {
                 }
             }
         }
-    }
     false
+}
+
+unsafe fn hwnd_app_info(hwnd: HWND) -> Option<(String, String)> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return None;
+    };
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+    let _ = CloseHandle(proc);
+    if !ok || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let exe = Path::new(&full)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if exe.is_empty() {
+        return None;
+    }
+    let friendly = friendly_app_name(&exe);
+    Some((exe, friendly))
+}
+
+/// Returns `(exe_filename, friendly_display_name)` of the clipboard owner process,
+/// falling back to the foreground window if the owner HWND is unset or unavailable.
+pub fn clipboard_source_app_info() -> (String, String) {
+    unsafe {
+        if let Ok(owner) = GetClipboardOwner()
+            && let Some(info) = hwnd_app_info(owner)
+        {
+            return info;
+        }
+        foreground_app_info()
+    }
 }
 
 /// Returns `(exe_filename, friendly_display_name)` of the current foreground application.
 pub fn foreground_app_info() -> (String, String) {
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return (String::new(), "Windows".to_string());
-        }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return (String::new(), "Windows".to_string());
-        }
-        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return (String::new(), "Windows".to_string());
-        };
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(proc);
-        if !ok || len == 0 {
-            return (String::new(), "Windows".to_string());
-        }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        let exe = Path::new(&full)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let friendly = friendly_app_name(&exe);
-        (exe, friendly)
+        hwnd_app_info(GetForegroundWindow()).unwrap_or_else(|| (String::new(), "Windows".to_string()))
     }
 }
 

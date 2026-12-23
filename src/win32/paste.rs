@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
@@ -43,14 +44,18 @@ fn precise_sleep(ms: u32) {
 }
 
 /// Restores focus to `prev_hwnd` and synthesizes a clean `Ctrl+V` keystroke.
-pub fn paste_into_window(prev_hwnd_raw: isize) {
+/// Returns `false` (leaving the item safely in the clipboard) if focus cannot be confirmed
+/// on `prev_hwnd` or if the clipboard changed while waiting.
+pub fn paste_into_window(prev_hwnd_raw: isize) -> bool {
     if prev_hwnd_raw == 0 {
-        return;
+        return false;
     }
     let target = HWND(prev_hwnd_raw as *mut c_void);
+    let expected_seq = unsafe { GetClipboardSequenceNumber() };
+
     let already_fg = unsafe {
         if !IsWindow(Some(target)).as_bool() {
-            return;
+            return false;
         }
         GetForegroundWindow() == target
     };
@@ -58,7 +63,7 @@ pub fn paste_into_window(prev_hwnd_raw: isize) {
     if !already_fg {
         force_foreground(target);
         let fg_start = Instant::now();
-        while fg_start.elapsed() < Duration::from_millis(45) {
+        while fg_start.elapsed() < Duration::from_millis(60) {
             if unsafe { GetForegroundWindow() == target } {
                 break;
             }
@@ -78,7 +83,17 @@ pub fn paste_into_window(prev_hwnd_raw: isize) {
     // Tiny settle window so the target app's message loop finishes WM_ACTIVATE before Ctrl+V
     precise_sleep(5);
 
-    send_ctrl_v();
+    // Re-verify target window focus and clipboard sequence right before synthesizing Ctrl+V
+    let safe_to_paste = unsafe {
+        IsWindow(Some(target)).as_bool()
+            && GetForegroundWindow() == target
+            && GetClipboardSequenceNumber() == expected_seq
+    };
+    if !safe_to_paste {
+        return false;
+    }
+
+    send_ctrl_v()
 }
 
 fn is_key_down(vk: VIRTUAL_KEY) -> bool {
@@ -94,16 +109,15 @@ fn any_interfering_modifier_down() -> bool {
         || is_key_down(VK_RWIN)
 }
 
-fn send_ctrl_v() {
+fn send_ctrl_v() -> bool {
     let inputs = [
         kbd_input(VK_CONTROL, false),
         kbd_input(VK_V, false),
         kbd_input(VK_V, true),
         kbd_input(VK_CONTROL, true),
     ];
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent == inputs.len() as u32
 }
 
 fn kbd_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {

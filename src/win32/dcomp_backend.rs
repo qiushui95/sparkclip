@@ -526,7 +526,9 @@ impl DCompWindowAdapter {
             return;
         }
 
-        if let Err(_) = unsafe { presenter.resize_if_needed(w, h) } {
+        if unsafe { presenter.resize_if_needed(w, h) }.is_err() {
+            // Drop old DirectComposition target BEFORE creating a new one for the same HWND
+            *presenter_ref = None;
             *presenter_ref = unsafe { DCompPresenter::create(self.hwnd, w, h) }.ok();
             self.renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
             return;
@@ -549,13 +551,14 @@ impl DCompWindowAdapter {
         let bb = region.bounding_box_size();
         self.needs_redraw.set(false);
 
-        if bb.width > 0 && bb.height > 0 {
-            if unsafe { presenter.present(&buf, w) }.is_err() {
-                drop(presenter_ref);
-                *self.presenter.borrow_mut() = unsafe { DCompPresenter::create(self.hwnd, w, h) }.ok();
-                self.renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
-                self.needs_redraw.set(true);
-            }
+        if bb.width > 0
+            && bb.height > 0
+            && unsafe { presenter.present(&buf, w) }.is_err()
+        {
+            *presenter_ref = None;
+            *presenter_ref = unsafe { DCompPresenter::create(self.hwnd, w, h) }.ok();
+            self.renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+            self.needs_redraw.set(true);
         }
         unsafe {
             let _ = ValidateRect(Some(self.hwnd), None);
@@ -639,35 +642,34 @@ impl WindowAdapter for DCompWindowAdapter {
     }
 }
 
+type UiQueue = Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>;
+
 thread_local! {
     static ACTIVE_ADAPTER: RefCell<Option<Weak<DCompWindowAdapter>>> = const { RefCell::new(None) };
-    static UI_QUEUE: RefCell<Option<Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>>> = const { RefCell::new(None) };
+    static UI_QUEUE: RefCell<Option<UiQueue>> = const { RefCell::new(None) };
 }
 
 pub fn trim_gpu_if_hidden() {
     ACTIVE_ADAPTER.with(|slot| {
-        if let Some(ref weak) = *slot.borrow() {
-            if let Some(adapter) = weak.upgrade() {
-                if !adapter.visible.get() {
+        if let Some(ref weak) = *slot.borrow()
+            && let Some(adapter) = weak.upgrade()
+                && !adapter.visible.get() {
                     adapter.trim_gpu();
                 }
-            }
-        }
     });
 }
 
 pub fn mark_adapter_hidden() {
     ACTIVE_ADAPTER.with(|slot| {
-        if let Some(ref weak) = *slot.borrow() {
-            if let Some(adapter) = weak.upgrade() {
+        if let Some(ref weak) = *slot.borrow()
+            && let Some(adapter) = weak.upgrade() {
                 adapter.visible.set(false);
             }
-        }
     });
 }
 
 struct Win32EventLoopProxy {
-    queue: Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>,
+    queue: UiQueue,
     quit_flag: Arc<AtomicBool>,
 }
 
@@ -711,7 +713,7 @@ impl EventLoopProxy for Win32EventLoopProxy {
 }
 
 struct Win32DCompPlatform {
-    queue: Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>,
+    queue: UiQueue,
     quit_flag: Arc<AtomicBool>,
 }
 
@@ -796,8 +798,8 @@ impl Platform for Win32DCompPlatform {
             let mut wait_for_vblank: Option<HANDLE> = None;
             let mut subpixel_anim_wake = false;
 
-            if let Some(ref adapter) = adapter_opt {
-                if adapter.wants_frame() {
+            if let Some(ref adapter) = adapter_opt
+                && adapter.wants_frame() {
                     if !adapter.has_active_presenter() || adapter.is_frame_slot_ready() {
                         adapter.render_and_present();
                         // Re-evaluate animations right after Present; if still animating, loop to wait on VBlank
@@ -811,7 +813,6 @@ impl Platform for Win32DCompPlatform {
                         }
                     }
                 }
-            }
 
             if self.quit_flag.load(Ordering::SeqCst) {
                 break;
@@ -846,11 +847,10 @@ impl Platform for Win32DCompPlatform {
                     QS_ALLINPUT,
                     MWMO_INPUTAVAILABLE,
                 );
-                if wait_for_vblank.is_some() && res == WAIT_OBJECT_0 {
-                    if let Some(ref adapter) = adapter_opt {
+                if wait_for_vblank.is_some() && res == WAIT_OBJECT_0
+                    && let Some(ref adapter) = adapter_opt {
                         adapter.mark_frame_slot_ready();
                     }
-                }
             }
         }
 
@@ -1183,8 +1183,8 @@ unsafe extern "system" fn wnd_proc(
                 char::from_u32(code as u32)
             };
 
-            if let Some(ch) = ch_opt {
-                if !ch.is_control() {
+            if let Some(ch) = ch_opt
+                && !ch.is_control() {
                     let text: SharedString = ch.to_string().into();
                     if repeat {
                         adapter
@@ -1199,7 +1199,6 @@ unsafe extern "system" fn wnd_proc(
                         .window
                         .dispatch_event(WindowEvent::KeyReleased { text });
                 }
-            }
             LRESULT(0)
         }
         WM_APP_INVOKE | WM_APP_QUIT => LRESULT(0),

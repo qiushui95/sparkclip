@@ -159,29 +159,34 @@ pub fn is_autostart_enabled() -> bool {
     is_registry_autostart_enabled()
 }
 
+fn normalize_dir_for_compare(p: &str) -> String {
+    p.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
 pub fn is_installed_via_msi() -> bool {
     let subkey = w!("Software\\SparkClip\\Install");
-    let value = w!("MsiInstalled");
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_READ, &mut hkey).is_ok() {
-            let mut data: u32 = 0;
-            let mut size = std::mem::size_of::<u32>() as u32;
-            let mut reg_type = REG_DWORD;
-            let ok = RegQueryValueExW(
-                hkey,
-                value,
-                None,
-                Some(&mut reg_type),
-                Some(&mut data as *mut u32 as *mut u8),
-                Some(&mut size),
-            )
-            .is_ok();
-            let _ = RegCloseKey(hkey);
-            return ok && data == 1;
-        }
+    let installed = read_reg_dword(HKEY_CURRENT_USER, subkey, w!("MsiInstalled")) == Some(1);
+    if !installed {
+        return false;
     }
-    false
+    if let Some(install_dir) = read_reg_sz(HKEY_CURRENT_USER, subkey, w!("InstallDir")) {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(cur_dir) = exe.parent()
+        {
+            return normalize_dir_for_compare(&cur_dir.to_string_lossy())
+                == normalize_dir_for_compare(&install_dir);
+        }
+        return false;
+    }
+    // Backwards compatibility with v0.1.3 MSI installs (before InstallDir was written):
+    // ensure we aren't running inside an Inno Setup directory.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(cur_dir) = exe.parent()
+        && cur_dir.join("unins000.exe").is_file()
+    {
+        return false;
+    }
+    true
 }
 
 fn read_reg_sz(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<String> {
@@ -620,5 +625,13 @@ mod tests {
         assert!(xml.contains("<Arguments>--minimized</Arguments>"));
         assert!(xml.contains("Spark &amp; Clip\\sparkclip.exe"));
         assert!(xml.contains("PC\\Test&lt;User&gt;"));
+    }
+
+    #[test]
+    fn normalizes_install_dir_paths_for_msi_match() {
+        assert_eq!(
+            normalize_dir_for_compare(r"C:\Users\Test\AppData\Local\Programs\SparkClip\"),
+            normalize_dir_for_compare(r"c:\users\test\appdata\local\programs\sparkclip")
+        );
     }
 }
