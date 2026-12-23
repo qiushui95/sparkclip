@@ -143,24 +143,29 @@ pub fn compute_image_hash(img: &RgbaImage) -> String {
     format!("img_{:x}", hasher.finalize())
 }
 
-pub fn save_rgba_image(img: &RgbaImage, images_dir: &Path) -> std::io::Result<SavedImage> {
-    fs::create_dir_all(images_dir)?;
-    let hash_hex = compute_image_hash(img);
+pub fn image_paths_for_hash(images_dir: &Path, hash_hex: &str) -> (PathBuf, PathBuf) {
+    (
+        images_dir.join(format!("{hash_hex}.png")),
+        images_dir.join(format!("{hash_hex}_thumb.png")),
+    )
+}
 
-    let full_path = images_dir.join(format!("{hash_hex}.png"));
-    let thumb_path = images_dir.join(format!("{hash_hex}_thumb.png"));
+pub fn save_rgba_image_with_hash(
+    img: &RgbaImage,
+    images_dir: &Path,
+    hash_hex: String,
+) -> std::io::Result<SavedImage> {
+    fs::create_dir_all(images_dir)?;
+    let (full_path, thumb_path) = image_paths_for_hash(images_dir, &hash_hex);
 
     if !full_path.exists() {
-        img.save(&full_path)
-            .map_err(std::io::Error::other)?;
+        img.save(&full_path).map_err(std::io::Error::other)?;
     }
 
     if !thumb_path.exists() {
         let dyn_img = DynamicImage::ImageRgba8(img.clone());
         let thumb = dyn_img.thumbnail(200, 120);
-        thumb
-            .save(&thumb_path)
-            .map_err(std::io::Error::other)?;
+        thumb.save(&thumb_path).map_err(std::io::Error::other)?;
     }
 
     let byte_size = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
@@ -173,6 +178,12 @@ pub fn save_rgba_image(img: &RgbaImage, images_dir: &Path) -> std::io::Result<Sa
         height: img.height(),
         byte_size,
     })
+}
+
+#[cfg(test)]
+pub fn save_rgba_image(img: &RgbaImage, images_dir: &Path) -> std::io::Result<SavedImage> {
+    let hash_hex = compute_image_hash(img);
+    save_rgba_image_with_hash(img, images_dir, hash_hex)
 }
 
 pub fn load_png_as_dib(path: &Path) -> Option<Vec<u8>> {

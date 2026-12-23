@@ -245,28 +245,96 @@ pub struct ConfigLoadResult {
     pub corrupted: bool,
 }
 
+fn is_inno_bootstrap_table(table: &toml::Table) -> bool {
+    !table.is_empty() && table.keys().all(|k| k == "lang" || k == "startup")
+}
+
+/// Inno Setup writes exactly `lang` and `startup`. Because `theme` sits between `lang`
+/// and `startup` in `Config` serialization order, a prefix-truncated SparkClip config
+/// can never contain only `{"lang", "startup"}`.
+fn is_exact_inno_bootstrap_table(table: &toml::Table) -> bool {
+    table.len() == 2 && table.contains_key("lang") && table.contains_key("startup")
+}
+
+/// Safety-critical privacy & retention fields that every full SparkClip config contains.
+fn has_required_safety_keys(table: &toml::Table) -> bool {
+    table.contains_key("history_limit")
+        && table.contains_key("retention_days")
+        && table.contains_key("ignore_passwords")
+        && table.contains_key("excluded_apps")
+}
+
 impl Config {
-    pub fn load_checked_from(path: &std::path::Path, existing_db_path: Option<&std::path::Path>) -> ConfigLoadResult {
+    /// Non-destructive defaults used when entering Safe Mode so that if the user later
+    /// confirms settings without inspecting retention limits, existing history is not pruned.
+    pub fn safe_mode_defaults() -> Self {
+        Self {
+            history_limit: 1000,
+            retention_days: 0,
+            ..Self::default()
+        }
+    }
+
+    pub fn load_checked_from(
+        path: &std::path::Path,
+        existing_db_path: Option<&std::path::Path>,
+    ) -> ConfigLoadResult {
+        let db_exists = existing_db_path.is_some_and(|db| db.exists());
         match fs::read_to_string(path) {
             Ok(raw) => {
                 if raw.trim().is_empty() {
                     let backup = path.with_extension("toml.corrupt");
                     let _ = fs::copy(path, &backup);
                     return ConfigLoadResult {
-                        config: Self::default(),
+                        config: Self::safe_mode_defaults(),
                         corrupted: true,
                     };
                 }
+                let Ok(table) = raw.parse::<toml::Table>() else {
+                    let backup = path.with_extension("toml.corrupt");
+                    let _ = fs::copy(path, &backup);
+                    return ConfigLoadResult {
+                        config: Self::safe_mode_defaults(),
+                        corrupted: true,
+                    };
+                };
+                if table.is_empty() {
+                    let backup = path.with_extension("toml.corrupt");
+                    let _ = fs::copy(path, &backup);
+                    return ConfigLoadResult {
+                        config: Self::safe_mode_defaults(),
+                        corrupted: true,
+                    };
+                }
+
+                let is_complete = has_required_safety_keys(&table);
+                let is_inno = is_exact_inno_bootstrap_table(&table)
+                    || (!db_exists && is_inno_bootstrap_table(&table));
+                if !is_complete && !is_inno {
+                    let backup = path.with_extension("toml.corrupt");
+                    let _ = fs::copy(path, &backup);
+                    return ConfigLoadResult {
+                        config: Self::safe_mode_defaults(),
+                        corrupted: true,
+                    };
+                }
+
                 match toml::from_str::<Config>(&raw) {
-                    Ok(cfg) => ConfigLoadResult {
-                        config: cfg,
-                        corrupted: false,
-                    },
+                    Ok(cfg) => {
+                        if !is_complete {
+                            // Hydrate minimal Inno Setup bootstrap config to full schema on disk
+                            let _ = cfg.save_to(path);
+                        }
+                        ConfigLoadResult {
+                            config: cfg,
+                            corrupted: false,
+                        }
+                    }
                     Err(_) => {
                         let backup = path.with_extension("toml.corrupt");
                         let _ = fs::copy(path, &backup);
                         ConfigLoadResult {
-                            config: Self::default(),
+                            config: Self::safe_mode_defaults(),
                             corrupted: true,
                         }
                     }
@@ -274,9 +342,9 @@ impl Config {
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 // If history.db already exists, a missing config.toml is unexpected -> enter safe mode
-                if existing_db_path.is_some_and(|db| db.exists()) {
+                if db_exists {
                     return ConfigLoadResult {
-                        config: Self::default(),
+                        config: Self::safe_mode_defaults(),
                         corrupted: true,
                     };
                 }
@@ -288,7 +356,7 @@ impl Config {
                 }
             }
             Err(_) => ConfigLoadResult {
-                config: Self::default(),
+                config: Self::safe_mode_defaults(),
                 corrupted: true,
             },
         }
@@ -329,18 +397,24 @@ impl Config {
         Ok(())
     }
 
-    /// Saves config atomically unless running in corrupted-config safe mode (prevents implicit
-    /// saves like recent emoji or update checks from overwriting a damaged config with defaults).
-    pub fn save(&self) -> std::io::Result<()> {
+    /// Saves non-critical background state (recent emoji/symbols, update timestamp, dismissed tip)
+    /// unless running in corrupted-config safe mode. Returns `Ok(false)` when skipped in safe mode.
+    pub fn save_implicit(&self) -> std::io::Result<bool> {
         if CONFIG_SAFE_MODE.load(Ordering::SeqCst) {
-            return Ok(());
+            return Ok(false);
         }
-        self.save_to(&Self::config_path())
+        self.save_to(&Self::config_path())?;
+        Ok(true)
     }
 
-    /// Explicitly persists user-confirmed settings and exits safe mode ONLY if the atomic write succeeds.
+    /// Explicitly persists user-confirmed settings atomically and exits safe mode ONLY if
+    /// the write succeeds. Never returns `Ok(())` without writing to disk.
     pub fn save_explicit(&self) -> std::io::Result<()> {
-        self.save_to(&Self::config_path())?;
+        self.save_explicit_to(&Self::config_path())
+    }
+
+    pub fn save_explicit_to(&self, target: &std::path::Path) -> std::io::Result<()> {
+        self.save_to(target)?;
         CONFIG_SAFE_MODE.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -363,39 +437,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn load_checked_detects_corrupt_empty_and_missing_with_db_and_save_is_atomic() {
+    fn load_checked_detects_corrupt_empty_truncated_and_missing_with_db_and_accepts_inno() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
         let fake_db = dir.path().join("history.db");
 
-        // 1. Corrupted TOML -> flagged corrupted, backup created, original intact
+        // 1. Corrupted TOML syntax -> flagged corrupted, backup created, safe non-destructive defaults
         fs::write(&cfg_path, "history_limit = \"not_a_number\"\n").unwrap();
         let res = Config::load_checked_from(&cfg_path, None);
         assert!(res.corrupted);
+        assert_eq!(res.config.history_limit, 1000);
+        assert_eq!(res.config.retention_days, 0);
         assert!(cfg_path.with_extension("toml.corrupt").exists());
 
-        // 2. Empty 0-byte config -> flagged corrupted (does NOT silently accept serde defaults)
-        fs::write(&cfg_path, "   \n").unwrap();
+        // 2. Empty / whitespace / comments-only config -> flagged corrupted
+        fs::write(&cfg_path, "   # only a comment\n").unwrap();
         let res_empty = Config::load_checked_from(&cfg_path, None);
         assert!(res_empty.corrupted);
 
-        // 3. Missing config when history.db already exists -> flagged corrupted (safe mode)
+        // 3. Truncated valid TOML (e.g. cut off after early UI keys) -> flagged corrupted!
+        fs::write(&cfg_path, "lang = \"uk\"\ntheme = \"dark\"\n").unwrap();
+        let res_trunc = Config::load_checked_from(&cfg_path, Some(&fake_db));
+        assert!(res_trunc.corrupted, "Truncated valid TOML must trigger Safe Mode");
+
+        // 4. Truncated valid TOML missing `excluded_apps` -> flagged corrupted!
+        fs::write(
+            &cfg_path,
+            "lang = \"uk\"\nhistory_limit = 500\nretention_days = 30\nignore_passwords = true\n",
+        )
+        .unwrap();
+        let res_trunc_priv = Config::load_checked_from(&cfg_path, Some(&fake_db));
+        assert!(
+            res_trunc_priv.corrupted,
+            "Config missing excluded_apps must trigger Safe Mode"
+        );
+
+        // 5. Minimal Inno Setup fresh-install config (`lang` + `startup`) -> accepted cleanly & hydrated
+        fs::write(&cfg_path, "lang = \"uk\"\r\nstartup = true\r\n").unwrap();
+        let res_inno = Config::load_checked_from(&cfg_path, Some(&fake_db));
+        assert!(!res_inno.corrupted, "Minimal Inno Setup config must remain compatible");
+        assert_eq!(res_inno.config.lang, Language::Uk);
+        assert!(res_inno.config.startup);
+        // After hydration, full safety keys are now on disk
+        let hydrated = fs::read_to_string(&cfg_path).unwrap();
+        assert!(hydrated.contains("excluded_apps"));
+
+        // 6. Missing config when history.db already exists -> flagged corrupted (safe mode)
         let _ = fs::remove_file(&cfg_path);
         fs::write(&fake_db, b"sqlite").unwrap();
         let res_missing = Config::load_checked_from(&cfg_path, Some(&fake_db));
         assert!(res_missing.corrupted);
-        assert!(!cfg_path.exists(), "Must not overwrite missing config when DB already exists");
+        assert!(
+            !cfg_path.exists(),
+            "Must not overwrite missing config when DB already exists"
+        );
 
-        // 4. Atomic save_to + load_checked_from round-trip
-        let cfg = Config {
+        // 7. Atomic save_explicit_to + load_checked_from round-trip
+        CONFIG_SAFE_MODE.store(true, Ordering::SeqCst);
+        let mut cfg = Config {
             history_limit: 250,
             retention_days: 90,
             ..Config::default()
         };
-        cfg.save_to(&cfg_path).unwrap();
+        cfg.excluded_apps.push("notepad.exe".into());
+        cfg.save_explicit_to(&cfg_path).unwrap();
+        assert!(!Config::is_safe_mode(), "save_explicit_to must exit Safe Mode on Ok");
         let loaded = Config::load_checked_from(&cfg_path, Some(&fake_db));
         assert!(!loaded.corrupted);
         assert_eq!(loaded.config.history_limit, 250);
         assert_eq!(loaded.config.retention_days, 90);
+        assert!(loaded.config.excluded_apps.iter().any(|e| e == "notepad.exe"));
     }
 }

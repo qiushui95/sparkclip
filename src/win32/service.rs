@@ -209,11 +209,34 @@ pub fn bump_history_gen() -> u64 {
     HISTORY_GEN.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-pub fn set_recording_paused(paused: bool) {
-    let prev = TRAY_PAUSED.swap(paused, Ordering::SeqCst);
+static PAUSE_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn set_recording_paused(paused: bool) -> bool {
+    let _guard = PAUSE_MUTATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = TRAY_PAUSED.load(Ordering::SeqCst);
     if prev != paused {
+        if !paused {
+            // Snapshot clipboard sequence BEFORE unpausing so any queued WM_CLIPBOARDUPDATE
+            // from before Resume is dropped (R3-07).
+            let seq = crate::win32::clipboard::current_clipboard_seq();
+            crate::win32::clipboard::mark_capture_boundary(seq);
+        }
+        TRAY_PAUSED.store(paused, Ordering::SeqCst);
         CAPTURE_EPOCH.fetch_add(1, Ordering::SeqCst);
     }
+    paused
+}
+
+pub fn toggle_recording_paused() -> bool {
+    let _guard = PAUSE_MUTATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let next = !TRAY_PAUSED.load(Ordering::SeqCst);
+    if !next {
+        let seq = crate::win32::clipboard::current_clipboard_seq();
+        crate::win32::clipboard::mark_capture_boundary(seq);
+    }
+    TRAY_PAUSED.store(next, Ordering::SeqCst);
+    CAPTURE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    next
 }
 
 pub struct SingleInstanceGuard {
@@ -312,9 +335,14 @@ impl ServiceHandle {
         }
     }
 
-    pub fn update_tray(&self, is_uk: bool, paused: bool) {
+    /// Updates ONLY the tray language and triggers a tooltip/menu refresh.
+    /// Intentionally never mutates `TRAY_PAUSED` (R3-06).
+    pub fn update_tray_language(&self, is_uk: bool) {
         TRAY_UK.store(is_uk, Ordering::SeqCst);
-        TRAY_PAUSED.store(paused, Ordering::SeqCst);
+        self.refresh_tray();
+    }
+
+    pub fn refresh_tray(&self) {
         let hwnd = HWND(self.hwnd as *mut c_void);
         if !hwnd.0.is_null() {
             unsafe {
@@ -703,7 +731,10 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
-            if !TRAY_PAUSED.load(Ordering::SeqCst) {
+            if !TRAY_PAUSED.load(Ordering::SeqCst)
+                && !crate::config::Config::is_safe_mode()
+                && !crate::win32::clipboard::is_current_clipboard_blocked_by_boundary()
+            {
                 let epoch = CAPTURE_EPOCH.load(Ordering::SeqCst);
                 let hgen = HISTORY_GEN.load(Ordering::SeqCst);
                 emit(ServiceEvent::ClipboardChanged(epoch, hgen));
@@ -751,11 +782,15 @@ unsafe extern "system" fn wnd_proc(
             match wparam.0 & 0xFFFF {
                 MENU_OPEN => emit(ServiceEvent::OpenClipboard),
                 MENU_PAUSE => {
-                    let next = !TRAY_PAUSED.load(Ordering::SeqCst);
-                    TRAY_PAUSED.store(next, Ordering::SeqCst);
-                    CAPTURE_EPOCH.fetch_add(1, Ordering::SeqCst);
-                    modify_tray_icon(hwnd);
-                    emit(ServiceEvent::PausedChanged(next));
+                    if is_recording_paused() && crate::config::Config::is_safe_mode() {
+                        // Do not silently unpause capture in corrupted-config Safe Mode:
+                        // open the UI so the user can review/confirm privacy settings first.
+                        emit(ServiceEvent::OpenClipboard);
+                    } else {
+                        let next = toggle_recording_paused();
+                        modify_tray_icon(hwnd);
+                        emit(ServiceEvent::PausedChanged(next));
+                    }
                 }
                 MENU_CLEAR => emit(ServiceEvent::ClearUnpinned),
                 MENU_SETTINGS => emit(ServiceEvent::OpenSettings),
@@ -809,14 +844,24 @@ mod tests {
     }
 
     #[test]
-    fn pause_toggle_advances_capture_epoch() {
+    fn pause_toggle_advances_capture_epoch_and_tray_lang_preserves_pause() {
         set_recording_paused(false);
         let e0 = current_capture_epoch();
         set_recording_paused(true);
         let e1 = current_capture_epoch();
         assert!(e1 > e0);
+        assert!(is_recording_paused());
+
+        // Updating tray language must NEVER clobber TRAY_PAUSED (R3-06)
+        let dummy_handle = ServiceHandle { hwnd: 0 };
+        dummy_handle.update_tray_language(false);
+        assert!(is_recording_paused());
+        dummy_handle.update_tray_language(true);
+        assert!(is_recording_paused());
+
         set_recording_paused(false);
         let e2 = current_capture_epoch();
         assert!(e2 > e1);
+        assert!(!is_recording_paused());
     }
 }

@@ -18,8 +18,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowThreadProcessId, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    GetWindowThreadProcessId, MessageBoxW, SystemParametersInfoW, MB_ICONERROR, MB_OK,
+    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -584,6 +584,19 @@ pub fn set_windows_clipboard_history_disabled(disable: bool) -> bool {
         let ok = RegSetValueExW(hkey, value, Some(0), REG_DWORD, Some(bytes)).is_ok();
         let _ = RegCloseKey(hkey);
         ok
+    }
+}
+
+pub fn show_fatal_error_dialog(title: &str, message: &str) {
+    let wide_title = to_wide(title);
+    let wide_msg = to_wide(message);
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(wide_msg.as_ptr()),
+            PCWSTR(wide_title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 

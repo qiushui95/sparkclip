@@ -23,10 +23,37 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/rostikowb/sparkclip" />
     <Property Id="ARPURLUPDATEINFO" Value="https://github.com/rostikowb/sparkclip/releases" />
 
-    <!-- Checkbox option defaults (unchecked = omit Property) -->
-    <Property Id="OPT_AUTOSTART" Value="1" />
-    <Property Id="OPT_DISABLE_WINCLIP" Value="1" />
-    <Property Id="OPT_STARTMENU" Value="1" />
+    <!-- Checkbox option defaults (unchecked = omit Property); preserved across upgrades via RegistrySearch -->
+    <Property Id="OPT_AUTOSTART" Value="1" Secure="yes" />
+    <Property Id="OPT_DISABLE_WINCLIP" Value="1" Secure="yes" />
+    <Property Id="OPT_STARTMENU" Value="1" Secure="yes" />
+    <Property Id="OPT_DESKTOP" Secure="yes" />
+
+    <Property Id="PREV_INSTALLDIR">
+      <RegistrySearch Id="RegPrevInstallDir" Root="HKCU" Key="Software\SparkClip\Install" Name="InstallDir" Type="raw" />
+    </Property>
+    <Property Id="PREV_OPT_SAVED">
+      <RegistrySearch Id="RegPrevOptSaved" Root="HKCU" Key="Software\SparkClip\Install" Name="OptionsSaved" Type="raw" />
+    </Property>
+    <Property Id="PREV_OPT_AUTOSTART">
+      <RegistrySearch Id="RegPrevOptAutoStart" Root="HKCU" Key="Software\SparkClip\Install" Name="OptAutoStart" Type="raw" />
+    </Property>
+    <Property Id="PREV_OPT_DISABLE_WINCLIP">
+      <RegistrySearch Id="RegPrevOptDisableWinClip" Root="HKCU" Key="Software\SparkClip\Install" Name="OptDisableWinClip" Type="raw" />
+    </Property>
+    <Property Id="PREV_OPT_STARTMENU">
+      <RegistrySearch Id="RegPrevOptStartMenu" Root="HKCU" Key="Software\SparkClip\Install" Name="OptStartMenu" Type="raw" />
+    </Property>
+    <Property Id="PREV_OPT_DESKTOP">
+      <RegistrySearch Id="RegPrevOptDesktop" Root="HKCU" Key="Software\SparkClip\Install" Name="OptDesktop" Type="raw" />
+    </Property>
+
+    <!-- Restore previous install directory & options once (UI sequence if interactive, Execute sequence if silent) -->
+    <SetProperty Id="INSTALLFOLDER" Value="[PREV_INSTALLDIR]" After="AppSearch" Sequence="first" Condition="PREV_INSTALLDIR" />
+    <SetProperty Id="OPT_AUTOSTART" Value="[PREV_OPT_AUTOSTART]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
+    <SetProperty Id="OPT_DISABLE_WINCLIP" Value="[PREV_OPT_DISABLE_WINCLIP]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
+    <SetProperty Id="OPT_STARTMENU" Value="[PREV_OPT_STARTMENU]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
+    <SetProperty Id="OPT_DESKTOP" Value="[PREV_OPT_DESKTOP]" After="AppSearch" Sequence="first" Condition="PREV_OPT_SAVED" />
 
     <util:CloseApplication Id="CloseSparkClip"
                            Target="sparkclip.exe"
@@ -152,6 +179,31 @@
                        Name="InstallDir"
                        Type="string"
                        Value="[INSTALLFOLDER]" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\SparkClip\Install"
+                       Name="OptionsSaved"
+                       Type="string"
+                       Value="1" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\SparkClip\Install"
+                       Name="OptAutoStart"
+                       Type="string"
+                       Value="[OPT_AUTOSTART]" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\SparkClip\Install"
+                       Name="OptDisableWinClip"
+                       Type="string"
+                       Value="[OPT_DISABLE_WINCLIP]" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\SparkClip\Install"
+                       Name="OptStartMenu"
+                       Type="string"
+                       Value="[OPT_STARTMENU]" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\SparkClip\Install"
+                       Name="OptDesktop"
+                       Type="string"
+                       Value="[OPT_DESKTOP]" />
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
         <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
       </Component>

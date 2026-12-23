@@ -1,0 +1,1680 @@
+use crate::app::controller::{parse_context_clip_id, Controller};
+use crate::app::workers::{OcrMailbox, PasteErrorMailbox, UpdateMailbox};
+use crate::config::{AccentMode, Config, Language, MaterialMode, ThemeMode, WindowPosition};
+use crate::diagnostics;
+use crate::storage::classifier::ClipKind;
+use crate::storage::db::Database;
+use crate::transform::{apply_transform, TransformKind};
+use crate::updater::{download_and_launch_update, fetch_latest_release};
+use crate::win32::clipboard::write_text;
+use crate::win32::ocr::recognize_image_file;
+use crate::win32::save_dialog::save_png_dialog;
+use crate::win32::service::is_recording_paused;
+use crate::win32::system::{
+    is_elevated_task_enabled, is_registry_autostart_enabled, is_running_elevated,
+    launch_elevated_self, open_in_explorer, open_shell_path, remove_elevated_task, set_autostart,
+    set_windows_clipboard_history_disabled,
+};
+use crate::AppWindow;
+
+use slint::{ComponentHandle, Image, SharedString, Timer, TimerMode};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct UpdateTimers {
+    pub _startup: Timer,
+    pub _periodic: Timer,
+}
+
+pub fn register_all_callbacks(
+    app: &AppWindow,
+    ctrl: &Rc<RefCell<Controller>>,
+    ocr_mailbox: OcrMailbox,
+    update_mailbox: UpdateMailbox,
+    paste_error_mailbox: PasteErrorMailbox,
+) -> UpdateTimers {
+    register_window_and_section_callbacks(
+        app,
+        ctrl,
+        ocr_mailbox.clone(),
+        update_mailbox.clone(),
+        paste_error_mailbox,
+    );
+    register_list_and_picker_callbacks(app, ctrl);
+    register_clip_action_callbacks(app, ctrl);
+    register_preview_editor_and_tools_callbacks(app, ctrl, ocr_mailbox);
+    register_context_menu_callbacks(app, ctrl);
+    register_settings_callbacks(app, ctrl);
+    register_updater_and_diagnostics_callbacks(app, ctrl, update_mailbox)
+}
+
+fn register_window_and_section_callbacks(
+    app: &AppWindow,
+    ctrl: &Rc<RefCell<Controller>>,
+    ocr_mailbox: OcrMailbox,
+    update_mailbox: UpdateMailbox,
+    paste_error_mailbox: PasteErrorMailbox,
+) {
+    // Virtualized viewport scroll handler
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_clips_scrolled(move |scroll_y| {
+            let Some(app) = weak.upgrade() else { return };
+            ctrl.borrow_mut().sync_visible_clips(&app, scroll_y, false);
+        });
+    }
+
+    // Intercept window close (Alt+F4) -> hide instead of quitting
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.window().on_close_requested(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.borrow_mut().hide_popup_window(&app);
+            }
+            slint::CloseRequestResponse::KeepWindowShown
+        });
+    }
+
+    // Section changes & internal wakeup commands
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_section_changed(move |sec| {
+            let Some(app) = weak.upgrade() else { return };
+            let s = sec.as_str();
+            match s {
+                "__open_history" => {
+                    let already_open =
+                        ctrl.borrow().popup_visible && ctrl.borrow().section == "history";
+                    if already_open {
+                        ctrl.borrow_mut().hide_popup_window(&app);
+                    } else {
+                        ctrl.borrow_mut().open_popup(&app, "history", &ctrl);
+                    }
+                    return;
+                }
+                "__open_emoji" => {
+                    let already_open =
+                        ctrl.borrow().popup_visible && ctrl.borrow().section == "emoji";
+                    if already_open {
+                        ctrl.borrow_mut().hide_popup_window(&app);
+                    } else {
+                        ctrl.borrow_mut().open_popup(&app, "emoji", &ctrl);
+                    }
+                    return;
+                }
+                "__open_settings" => {
+                    let mut c = ctrl.borrow_mut();
+                    c.open_popup(&app, "history", &ctrl);
+                    c.config.elevated_mode = is_running_elevated() || is_elevated_task_enabled();
+                    c.config.startup = is_registry_autostart_enabled() || c.config.elevated_mode;
+                    c.sync_settings_props(&app);
+                    app.set_page("settings".into());
+                    return;
+                }
+                "__open_clear" => {
+                    ctrl.borrow_mut().open_popup(&app, "history", &ctrl);
+                    if app.get_has_unpinned() {
+                        app.set_active_overlay("confirm-clear".into());
+                    }
+                    return;
+                }
+                "__clipboard_updated" => {
+                    let mut c = ctrl.borrow_mut();
+                    if c.popup_visible {
+                        if app.get_active_overlay().as_str() == "context" {
+                            app.set_active_overlay(SharedString::default());
+                        }
+                        c.reload_from_db();
+                        c.render_current_section(&app);
+                    }
+                    return;
+                }
+                "__pause_on" | "__pause_off" => {
+                    // Single source of truth is the Win32 atomic; UI reflects current state.
+                    let actual = is_recording_paused();
+                    let mut c = ctrl.borrow_mut();
+                    c.paused = actual;
+                    app.set_paused(actual);
+                    app.set_safe_mode(Config::is_safe_mode());
+                    return;
+                }
+                "__paste_error" => {
+                    let drained: Vec<_> = paste_error_mailbox
+                        .lock()
+                        .map(|mut q| q.drain(..).collect())
+                        .unwrap_or_default();
+                    if let Some((uk, en)) = drained.into_iter().last() {
+                        let mut c = ctrl.borrow_mut();
+                        let msg = c.t(&uk, &en).to_string();
+                        c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                    }
+                    return;
+                }
+                "__ocr_done" => {
+                    let drained: Vec<_> = ocr_mailbox
+                        .lock()
+                        .map(|mut q| q.drain(..).collect())
+                        .unwrap_or_default();
+                    let mut c = ctrl.borrow_mut();
+                    for (req_seq, result, src_app) in drained {
+                        if req_seq != c.ocr_seq
+                            || !c.popup_visible
+                            || app.get_page().as_str() != "preview"
+                        {
+                            continue;
+                        }
+                        app.set_ocr_busy(false);
+                        match result {
+                            Ok(text) => {
+                                let copied = write_text(&text).is_written();
+                                if !is_recording_paused()
+                                    && c.policy.privacy_snapshot().capture_allowed
+                                    && let Ok(d) = c.db.lock()
+                                {
+                                    let _ = d.insert_text(&text, &src_app);
+                                }
+                                c.reload_from_db();
+                                app.set_editor_text(text.into());
+                                app.set_page("editor".into());
+                                let msg = if copied {
+                                    c.t("Текст розпізнано й скопійовано", "Text recognized and copied")
+                                } else {
+                                    c.t(
+                                        "Текст розпізнано (не вдалося скопіювати)",
+                                        "Text recognized (clipboard copy failed)",
+                                    )
+                                }
+                                .to_string();
+                                c.show_notice(&app, msg, !copied, false, app.as_weak(), &ctrl);
+                            }
+                            Err(err) => {
+                                let msg = if err == "no_text" {
+                                    c.t("На зображенні не знайдено тексту", "No text found in image")
+                                        .to_string()
+                                } else if err == "no_language_pack" {
+                                    c.t(
+                                        "Не знайдено мовних пакетів OCR у Windows",
+                                        "No Windows OCR language pack installed",
+                                    )
+                                    .to_string()
+                                } else {
+                                    c.t("Помилка розпізнавання тексту", "OCR recognition failed")
+                                        .to_string()
+                                };
+                                c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                            }
+                        }
+                    }
+                    return;
+                }
+                "__update_done" => {
+                    app.set_update_checking(false);
+                    let payload = update_mailbox.lock().ok().and_then(|mut g| g.take());
+                    let Some((manual, res)) = payload else { return };
+                    let mut c = ctrl.borrow_mut();
+                    if res.is_ok() {
+                        c.config.last_update_check = Database::now_secs();
+                        let _ = c.config.save_implicit();
+                    }
+
+                    match res {
+                        Ok(Some(rel)) => {
+                            if !manual && rel.version == c.config.skipped_version {
+                                return;
+                            }
+                            c.latest_release = Some(rel);
+                            c.sync_settings_props(&app);
+                            if manual {
+                                app.set_update_status(SharedString::default());
+                                app.set_page("update".into());
+                            }
+                        }
+                        Ok(None) => {
+                            if manual {
+                                c.latest_release = None;
+                                c.sync_settings_props(&app);
+                                let msg = c
+                                    .t("У вас остання версія", "You're up to date")
+                                    .to_string();
+                                c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+                            }
+                        }
+                        Err(_) => {
+                            if manual {
+                                let msg = c
+                                    .t(
+                                        "Не вдалося перевірити оновлення",
+                                        "Could not check for updates",
+                                    )
+                                    .to_string();
+                                c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                            }
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+
+            let mut c = ctrl.borrow_mut();
+            if app.get_page().as_str() == "list" {
+                let sy = if c.is_picker() {
+                    app.get_picker_scroll_y()
+                } else {
+                    app.get_list_scroll_y()
+                };
+                c.view_mut().scroll_y = sy;
+            }
+            c.clear_notice(&app);
+            c.section = s.to_string();
+            app.set_page("list".into());
+            c.render_current_section(&app);
+            let restore_y = c.view().scroll_y;
+            if c.is_picker() {
+                app.set_picker_scroll_y(restore_y);
+            } else {
+                app.set_list_scroll_y(restore_y);
+                c.sync_visible_clips(&app, restore_y, true);
+            }
+            app.invoke_focus_search();
+        });
+    }
+}
+
+fn register_list_and_picker_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) {
+    // Search changed
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_search_changed(move |query| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let prev_q = c.view().query.clone();
+            let new_q = query.to_string();
+            if prev_q != new_q {
+                if app.get_active_overlay().as_str() == "context" {
+                    app.set_active_overlay(SharedString::default());
+                }
+                c.view_mut().query = new_q;
+                c.view_mut().selected_index = 0;
+                c.view_mut().scroll_y = 0.0;
+                app.set_list_scroll_y(0.0);
+                app.set_picker_scroll_y(0.0);
+            }
+            c.render_current_section(&app);
+        });
+    }
+
+    // Type filter changed
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_filter_changed(move |f| {
+            let Some(app) = weak.upgrade() else { return };
+            if app.get_active_overlay().as_str() == "context" {
+                app.set_active_overlay(SharedString::default());
+            }
+            let mut c = ctrl.borrow_mut();
+            c.view_mut().filter = f.to_string();
+            c.view_mut().selected_index = 0;
+            c.view_mut().scroll_y = 0.0;
+            app.set_list_scroll_y(0.0);
+            c.render_current_section(&app);
+        });
+    }
+
+    // Direct selection
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_select_index(move |idx| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let max_len = if c.is_picker() {
+                c.shown_glyphs.len()
+            } else {
+                c.shown_clips.len()
+            };
+            if max_len == 0 {
+                return;
+            }
+            let clamped = (idx.max(0) as usize).min(max_len - 1);
+            c.view_mut().selected_index = clamped;
+            app.set_selected_index(clamped as i32);
+            if c.is_picker() {
+                c.sync_selected_glyph_footer(&app);
+            } else {
+                c.sync_selected_clip_meta(&app);
+            }
+        });
+    }
+
+    // Keyboard linear selection move
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_move_selection(move |delta| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let max_len = if c.is_picker() {
+                c.shown_glyphs.len()
+            } else {
+                c.shown_clips.len()
+            };
+            if max_len == 0 {
+                return;
+            }
+            let cur = c.view().selected_index as isize;
+            let next = if delta <= -1000 {
+                0
+            } else if delta >= 1000 {
+                (max_len - 1) as isize
+            } else {
+                (cur + delta as isize).clamp(0, (max_len - 1) as isize)
+            } as usize;
+
+            c.view_mut().selected_index = next;
+            app.set_selected_index(next as i32);
+            if c.is_picker() {
+                c.sync_selected_glyph_footer(&app);
+            } else {
+                c.sync_selected_clip_meta(&app);
+                c.scroll_selected_clip_visible(&app);
+            }
+        });
+    }
+
+    // Keyboard vertical grid navigation in Emoji/Symbols picker
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_move_picker_vertical(move |dir| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if c.shown_glyphs.is_empty() {
+                return;
+            }
+            let cur = c.view().selected_index;
+            let Some(cur_entry) = c.shown_glyphs.get(cur) else { return };
+            let cur_row = cur_entry.row_index as isize;
+            let target_row = cur_row + dir as isize;
+            if target_row < 0 {
+                return;
+            }
+            let cur_x_frac = if cur_entry.is_kaomoji_row {
+                (cur_entry.col_index as f32 + 0.5) / 3.0
+            } else {
+                (cur_entry.col_index as f32 + 0.5) / 8.0
+            };
+
+            let mut best: Option<(usize, f32)> = None;
+            for (i, e) in c.shown_glyphs.iter().enumerate() {
+                if e.row_index as isize == target_row {
+                    let xf = if e.is_kaomoji_row {
+                        (e.col_index as f32 + 0.5) / 3.0
+                    } else {
+                        (e.col_index as f32 + 0.5) / 8.0
+                    };
+                    let dist = (xf - cur_x_frac).abs();
+                    if best.map(|(_, d)| dist < d).unwrap_or(true) {
+                        best = Some((i, dist));
+                    }
+                }
+            }
+            if let Some((next_idx, _)) = best {
+                c.view_mut().selected_index = next_idx;
+                app.set_selected_index(next_idx as i32);
+                c.sync_selected_glyph_footer(&app);
+            }
+        });
+    }
+
+    // Picker category jump
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_picker_category_clicked(move |gi| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let g = gi.max(0) as usize;
+            if let Some(first_idx) = c.shown_glyphs.iter().position(|e| e.group_index == g) {
+                c.view_mut().selected_index = first_idx;
+                app.set_selected_index(first_idx as i32);
+                c.sync_selected_glyph_footer(&app);
+            }
+            if let Some(&y) = c.picker_group_offsets.get(g) {
+                app.invoke_scroll_picker_to(y);
+            }
+            app.invoke_focus_search();
+        });
+    }
+}
+
+fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) {
+    // Paste clip (Enter / Shift+Enter / click / 1..9)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_paste_clip(move |idx, plain| {
+            let Some(app) = weak.upgrade() else { return };
+            let rec_opt = {
+                let c = ctrl.borrow();
+                if app.get_page().as_str() == "preview" {
+                    c.preview_item.clone()
+                } else {
+                    c.shown_clips
+                        .get(idx.max(0) as usize)
+                        .and_then(|s| c.load_full_record(s.id))
+                }
+            };
+            if let Some(rec) = rec_opt {
+                ctrl.borrow_mut().paste_clip_record(&app, rec, plain, &ctrl);
+            }
+        });
+    }
+
+    // Paste glyph (click)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_paste_glyph(move |glyph| {
+            let Some(app) = weak.upgrade() else { return };
+            let g = glyph.to_string();
+            let mut c = ctrl.borrow_mut();
+            if c.section == "emoji" {
+                c.config.push_recent_emoji(&g);
+            } else {
+                c.config.push_recent_symbol(&g);
+            }
+            let _ = c.config.save_implicit();
+            c.paste_text_and_hide(&app, &g, &ctrl);
+        });
+    }
+
+    // Paste currently selected glyph (Enter)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_paste_current_glyph(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let glyph_opt = {
+                let c = ctrl.borrow();
+                c.shown_glyphs
+                    .get(c.view().selected_index)
+                    .map(|e| e.glyph.glyph.to_string())
+            };
+            if let Some(g) = glyph_opt {
+                let mut c = ctrl.borrow_mut();
+                if c.section == "emoji" {
+                    c.config.push_recent_emoji(&g);
+                } else {
+                    c.config.push_recent_symbol(&g);
+                }
+                let _ = c.config.save_implicit();
+                c.paste_text_and_hide(&app, &g, &ctrl);
+            }
+        });
+    }
+
+    // Copy selected without hiding (Ctrl+C)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_copy_selected(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let ok = if c.is_picker() {
+                c.shown_glyphs
+                    .get(c.view().selected_index)
+                    .map(|e| write_text(e.glyph.glyph).is_written())
+                    .unwrap_or(false)
+            } else {
+                let rec = if app.get_page().as_str() == "preview" {
+                    c.preview_item.clone()
+                } else {
+                    c.shown_clips
+                        .get(c.view().selected_index)
+                        .and_then(|s| c.load_full_record(s.id))
+                };
+                rec.map(|r| c.write_clip_to_clipboard(&r, false).is_written())
+                    .unwrap_or(false)
+            };
+            let msg = if ok {
+                c.t("Скопійовано", "Copied").to_string()
+            } else {
+                c.t("Не вдалося скопіювати", "Copy failed").to_string()
+            };
+            c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
+        });
+    }
+
+    // Pin / Unpin (Ctrl+P / button)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_toggle_pin_clip(move |idx| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let id_opt = if app.get_page().as_str() == "preview" {
+                c.preview_item.as_ref().map(|r| r.id)
+            } else {
+                c.shown_clips.get(idx.max(0) as usize).map(|r| r.id)
+            };
+            let Some(id) = id_opt else { return };
+            let pinned_now = c
+                .db
+                .lock()
+                .ok()
+                .and_then(|d| d.toggle_pin(id).ok())
+                .unwrap_or(false);
+            c.reload_from_db();
+            if app.get_page().as_str() == "preview" {
+                if let Some(ref mut p) = c.preview_item {
+                    p.pinned = pinned_now;
+                }
+                let mut pd = app.get_preview_data();
+                pd.pinned = pinned_now;
+                app.set_preview_data(pd);
+            } else {
+                c.render_current_section(&app);
+            }
+            let msg = if pinned_now {
+                c.t("Закріплено", "Pinned").to_string()
+            } else {
+                c.t("Відкріплено", "Unpinned").to_string()
+            };
+            c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+            app.invoke_focus_search();
+        });
+    }
+
+    // Delete with 5s Undo
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_delete_clip(move |idx| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let id_opt = if app.get_page().as_str() == "preview" {
+                c.preview_item.as_ref().map(|r| r.id)
+            } else {
+                c.shown_clips.get(idx.max(0) as usize).map(|r| r.id)
+            };
+            let Some(id) = id_opt else { return };
+            if let Some(old) = c.take_pending_undo() {
+                c.cleanup_undo_record(&old);
+            }
+            let deleted = c
+                .db
+                .lock()
+                .ok()
+                .and_then(|d| d.delete_by_id(id).ok())
+                .flatten();
+            if let Some(rec) = deleted {
+                c.set_pending_undo(Some(rec));
+                c.reload_from_db();
+                if app.get_page().as_str() == "preview" {
+                    c.preview_item = None;
+                    app.set_page("list".into());
+                }
+                c.render_current_section(&app);
+                let msg = c.t("Запис видалено", "Item deleted").to_string();
+                c.show_notice(&app, msg, false, true, app.as_weak(), &ctrl);
+                app.invoke_focus_search();
+            }
+        });
+    }
+
+    // Undo Delete
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_undo_delete(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if let Some(rec) = c.take_pending_undo() {
+                let restored_id = rec.id;
+                if let Ok(d) = c.db.lock() {
+                    let _ = d.restore_record(&rec);
+                }
+                c.notice_timer.stop();
+                app.set_notice_visible(false);
+                app.set_notice_has_undo(false);
+                c.reload_from_db();
+                c.render_current_section(&app);
+                if let Some(pos) = c.shown_clips.iter().position(|r| r.id == restored_id) {
+                    c.view_mut().selected_index = pos;
+                    app.set_selected_index(pos as i32);
+                    c.sync_selected_clip_meta(&app);
+                    c.scroll_selected_clip_visible(&app);
+                }
+                app.invoke_focus_search();
+            }
+        });
+    }
+
+    // Pause / Resume recording (also handles Safe Mode explicit confirmation)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_toggle_pause(move || {
+            let Some(app) = weak.upgrade() else { return };
+            ctrl.borrow_mut().toggle_pause_recording(&app, &ctrl);
+        });
+    }
+
+    // Confirm clear unpinned
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_confirm_clear_unpinned(move || {
+            let Some(app) = weak.upgrade() else { return };
+            ctrl.borrow_mut().clear_unpinned_items(&app, &ctrl);
+        });
+    }
+}
+
+fn register_preview_editor_and_tools_callbacks(
+    app: &AppWindow,
+    ctrl: &Rc<RefCell<Controller>>,
+    ocr_mailbox: OcrMailbox,
+) {
+    // Open Quick Preview (Space)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_open_preview(move |idx| {
+            let Some(app) = weak.upgrade() else { return };
+            let rec_opt = {
+                let c = ctrl.borrow();
+                c.shown_clips
+                    .get(idx.max(0) as usize)
+                    .and_then(|s| c.load_full_record(s.id))
+            };
+            if let Some(rec) = rec_opt {
+                ctrl.borrow_mut().open_preview_for(&app, rec);
+            }
+        });
+    }
+
+    // Open Inline Editor
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_open_editor(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let text = ctrl
+                .borrow()
+                .preview_item
+                .as_ref()
+                .map(|r| r.text_content.clone())
+                .unwrap_or_default();
+            app.set_editor_text(text.into());
+            app.set_page("editor".into());
+        });
+    }
+
+    // Open External (Explorer for files / Default viewer for images)
+    {
+        let ctrl = Rc::clone(ctrl);
+        app.on_open_external_preview(move || {
+            let c = ctrl.borrow();
+            if let Some(ref rec) = c.preview_item {
+                match rec.kind {
+                    ClipKind::File => {
+                        if let Some(ref dir) = rec.file_dir {
+                            open_in_explorer(dir, rec.files.first().map(|s| s.as_str()));
+                        }
+                    }
+                    ClipKind::Image => {
+                        if let Some(ref p) = rec.image_path {
+                            open_shell_path(p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    // Paste / Copy from working-copy editor
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_paste_edited(move |text| {
+            let Some(app) = weak.upgrade() else { return };
+            ctrl.borrow_mut()
+                .paste_text_and_hide(&app, text.as_str(), &ctrl);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_copy_edited(move |text| {
+            let Some(app) = weak.upgrade() else { return };
+            let ok = write_text(text.as_str()).is_written();
+            let mut c = ctrl.borrow_mut();
+            let msg = if ok {
+                c.t("Скопійовано", "Copied").to_string()
+            } else {
+                c.t("Не вдалося скопіювати", "Copy failed").to_string()
+            };
+            c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
+        });
+    }
+
+    // Navigation: Settings, Shortcuts, Excluded, Back, Dismiss
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_open_settings(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if app.get_page().as_str() == "list" {
+                c.view_mut().scroll_y = app.get_list_scroll_y();
+            }
+            c.config.elevated_mode = is_running_elevated() || is_elevated_task_enabled();
+            c.config.startup = is_registry_autostart_enabled() || c.config.elevated_mode;
+            c.sync_settings_props(&app);
+            app.set_page("settings".into());
+        });
+    }
+    {
+        let weak = app.as_weak();
+        app.on_open_shortcuts(move || {
+            if let Some(app) = weak.upgrade() {
+                app.set_page("keys".into());
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_open_excluded(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.borrow().sync_settings_props(&app);
+                app.set_page("excluded".into());
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_go_back(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let cur = app.get_page().to_string();
+            match cur.as_str() {
+                "editor" => app.set_page("preview".into()),
+                "excluded" | "update" => {
+                    ctrl.borrow().sync_settings_props(&app);
+                    app.set_page("settings".into());
+                }
+                _ => {
+                    let mut c = ctrl.borrow_mut();
+                    if cur == "settings" {
+                        c.apply_pending_retention_prune(&app, Some(&ctrl));
+                    }
+                    if cur == "preview" {
+                        c.ocr_seq = c.ocr_seq.wrapping_add(1);
+                        app.set_ocr_busy(false);
+                    }
+                    c.preview_item = None;
+                    let mut pd = app.get_preview_data();
+                    pd.full_image = Image::default();
+                    app.set_preview_data(pd);
+                    app.set_page("list".into());
+                    c.render_current_section(&app);
+                    let sy = c.view().scroll_y;
+                    if c.is_picker() {
+                        app.set_picker_scroll_y(sy);
+                    } else {
+                        app.set_list_scroll_y(sy);
+                    }
+                    app.invoke_focus_search();
+                }
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_dismiss_popup(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.borrow_mut().hide_popup_window(&app);
+            }
+        });
+    }
+
+    // Offline Windows OCR ("Extract text")
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        let ocr_box = Arc::clone(&ocr_mailbox);
+        app.on_run_ocr(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let (req_seq, img_path, src_app) = {
+                let mut c = ctrl.borrow_mut();
+                c.ocr_seq = c.ocr_seq.wrapping_add(1);
+                let seq = c.ocr_seq;
+                let Some(ref rec) = c.preview_item else { return };
+                let Some(ref p) = rec.image_path else { return };
+                (seq, std::path::PathBuf::from(p), rec.source_app.clone())
+            };
+            app.set_ocr_busy(true);
+            let weak_done = app.as_weak();
+            let mailbox = Arc::clone(&ocr_box);
+
+            std::thread::spawn(move || {
+                let result = recognize_image_file(&img_path);
+                if let Ok(mut q) = mailbox.lock() {
+                    q.push_back((req_seq, result, src_app));
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_done.upgrade() {
+                        app.invoke_section_changed("__ocr_done".into());
+                    }
+                });
+            });
+        });
+    }
+
+    // Save Image as PNG (Ctrl+S or button)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_save_image(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let (hwnd, path_opt) = {
+                let c = ctrl.borrow();
+                (
+                    c.hwnd,
+                    c.preview_item
+                        .as_ref()
+                        .and_then(|r| r.image_path.clone())
+                        .map(std::path::PathBuf::from),
+                )
+            };
+            let Some(src_path) = path_opt else { return };
+            ctrl.borrow().focus_timer.stop();
+            let res = save_png_dialog(hwnd, &src_path);
+            {
+                let mut c = ctrl.borrow_mut();
+                if c.popup_visible {
+                    c.start_focus_watcher(&app, &ctrl);
+                }
+                match res {
+                    Ok(Some(_dest)) => {
+                        let msg = c.t("Зображення збережено", "Image saved").to_string();
+                        c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let msg = c
+                            .t("Не вдалося зберегти PNG", "Failed to save PNG")
+                            .to_string();
+                        c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                    }
+                }
+            }
+        });
+    }
+
+    // Open URL in default browser
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_open_item_url(move |idx| {
+            let Some(app) = weak.upgrade() else { return };
+            let url_opt = {
+                let c = ctrl.borrow();
+                let rec = if idx < 0 {
+                    c.preview_item.clone()
+                } else {
+                    c.shown_clips
+                        .get(idx as usize)
+                        .and_then(|s| c.load_full_record(s.id))
+                };
+                rec.filter(|r| r.kind == ClipKind::Url)
+                    .map(|r| r.text_content)
+            };
+            if let Some(url) = url_opt {
+                ctrl.borrow_mut().hide_popup_window(&app);
+                open_shell_path(url.trim());
+            }
+        });
+    }
+
+    // Quick Text Transforms
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_transform_clip(move |idx, kind_s, paste_directly| {
+            let Some(app) = weak.upgrade() else { return };
+            let Some(kind) = TransformKind::from_str(kind_s.as_str()) else {
+                return;
+            };
+            let src_opt = {
+                let c = ctrl.borrow();
+                if idx < 0 {
+                    c.preview_item.as_ref().map(|r| r.text_content.clone())
+                } else {
+                    c.shown_clips
+                        .get(idx as usize)
+                        .and_then(|s| c.load_full_record(s.id))
+                        .map(|r| r.text_content)
+                }
+            };
+            let Some(src_text) = src_opt else { return };
+            let Some(transformed) = apply_transform(&src_text, kind) else {
+                return;
+            };
+
+            if paste_directly {
+                ctrl.borrow_mut()
+                    .paste_text_and_hide(&app, &transformed, &ctrl);
+            } else {
+                let copied = write_text(&transformed).is_written();
+                app.set_editor_text(transformed.into());
+                app.set_page("editor".into());
+                let mut c = ctrl.borrow_mut();
+                let msg = if copied {
+                    c.t("Перетворено й скопійовано", "Transformed and copied")
+                } else {
+                    c.t(
+                        "Перетворено (не вдалося скопіювати)",
+                        "Transformed (clipboard copy failed)",
+                    )
+                }
+                .to_string();
+                c.show_notice(&app, msg, !copied, false, app.as_weak(), &ctrl);
+            }
+        });
+    }
+}
+
+fn register_context_menu_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) {
+    // Strictly ID-bound context menu actions: never narrow i64, never fall back to selected_index (R3-03).
+    let ctrl = Rc::clone(ctrl);
+    let weak = app.as_weak();
+    app.on_context_action(move |clip_id_raw, action| {
+        let Some(app) = weak.upgrade() else { return };
+        let Some(id) = parse_context_clip_id(clip_id_raw.as_str()) else {
+            return;
+        };
+        let act = action.as_str();
+
+        if act == "paste" || act == "paste-plain" {
+            let rec = ctrl.borrow().load_full_record(id);
+            if let Some(rec) = rec {
+                ctrl.borrow_mut()
+                    .paste_clip_record(&app, rec, act == "paste-plain", &ctrl);
+            }
+        } else if act == "preview" {
+            let rec = ctrl.borrow().load_full_record(id);
+            if let Some(rec) = rec {
+                ctrl.borrow_mut().open_preview_for(&app, rec);
+            }
+        } else if act == "open-url" {
+            let url_opt = ctrl
+                .borrow()
+                .load_full_record(id)
+                .filter(|r| r.kind == ClipKind::Url)
+                .map(|r| r.text_content);
+            if let Some(url) = url_opt {
+                ctrl.borrow_mut().hide_popup_window(&app);
+                open_shell_path(url.trim());
+            }
+        } else if act == "copy" {
+            let mut c = ctrl.borrow_mut();
+            let ok = c
+                .load_full_record(id)
+                .map(|r| c.write_clip_to_clipboard(&r, false).is_written())
+                .unwrap_or(false);
+            let msg = if ok {
+                c.t("Скопійовано", "Copied").to_string()
+            } else {
+                c.t("Не вдалося скопіювати", "Copy failed").to_string()
+            };
+            c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
+        } else if act == "toggle-pin" {
+            let mut c = ctrl.borrow_mut();
+            let pinned_now = c
+                .db
+                .lock()
+                .ok()
+                .and_then(|d| d.toggle_pin(id).ok())
+                .unwrap_or(false);
+            c.reload_from_db();
+            c.render_current_section(&app);
+            let msg = if pinned_now {
+                c.t("Закріплено", "Pinned").to_string()
+            } else {
+                c.t("Відкріплено", "Unpinned").to_string()
+            };
+            c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+            app.invoke_focus_search();
+        } else if act == "delete" {
+            let mut c = ctrl.borrow_mut();
+            if let Some(old) = c.take_pending_undo() {
+                c.cleanup_undo_record(&old);
+            }
+            let deleted = c
+                .db
+                .lock()
+                .ok()
+                .and_then(|d| d.delete_by_id(id).ok())
+                .flatten();
+            if let Some(rec) = deleted {
+                c.set_pending_undo(Some(rec));
+                c.reload_from_db();
+                c.render_current_section(&app);
+                let msg = c.t("Запис видалено", "Item deleted").to_string();
+                c.show_notice(&app, msg, false, true, app.as_weak(), &ctrl);
+                app.invoke_focus_search();
+            }
+        } else if let Some(kind_s) = act.strip_prefix("transform:")
+            && let Some(kind) = TransformKind::from_str(kind_s)
+        {
+            let src = ctrl.borrow().load_full_record(id).map(|r| r.text_content);
+            if let Some(text) = src
+                && let Some(transformed) = apply_transform(&text, kind)
+            {
+                ctrl.borrow_mut()
+                    .paste_text_and_hide(&app, &transformed, &ctrl);
+            }
+        }
+    });
+}
+
+fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) {
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_cycle_hotkey(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.hotkey = match cfg.hotkey.as_str() {
+                    "Win+V" => "Alt+V".into(),
+                    "Alt+V" => "Ctrl+Shift+V".into(),
+                    _ => "Win+V".into(),
+                };
+            }) {
+                c.service.reload_hotkeys(
+                    &c.config.hotkey,
+                    &c.config.emoji_hotkey,
+                    c.config.replace_win_emoji,
+                );
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_cycle_position(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.position = match cfg.position {
+                    WindowPosition::Cursor => WindowPosition::Caret,
+                    WindowPosition::Caret => WindowPosition::Center,
+                    WindowPosition::Center => WindowPosition::Corner,
+                    WindowPosition::Corner => WindowPosition::Cursor,
+                };
+            }) {
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_set_lang(move |lang| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let parsed = Language::from_str_lossy(lang.as_str());
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.lang = parsed;
+            }) {
+                // Only updates tray language; NEVER overwrites TRAY_PAUSED (R3-06).
+                c.service.update_tray_language(c.is_uk());
+                c.apply_theme(&app);
+                c.render_current_section(&app);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_set_startup_toggle(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let next = !c.config.startup;
+            if !next && c.config.elevated_mode {
+                let removed = if is_running_elevated() {
+                    remove_elevated_task().is_ok()
+                } else {
+                    c.focus_timer.stop();
+                    let launched = launch_elevated_self("--remove-elevated-task");
+                    if c.popup_visible {
+                        c.start_focus_watcher(&app, &ctrl);
+                    }
+                    launched
+                };
+                if removed {
+                    let _ = set_autostart(false);
+                    let _ = c.commit_config_change(&app, &ctrl, |cfg| {
+                        cfg.elevated_mode = false;
+                        cfg.startup = false;
+                    });
+                } else {
+                    let msg = c
+                        .t("Запит UAC скасовано", "UAC prompt cancelled")
+                        .to_string();
+                    c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                }
+            } else if set_autostart(next) {
+                let _ = c.commit_config_change(&app, &ctrl, |cfg| {
+                    cfg.startup = next;
+                });
+            }
+            c.sync_settings_props(&app);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_toggle_elevated_mode(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if !c.config.elevated_mode {
+                c.focus_timer.stop();
+                let launched = launch_elevated_self("--install-elevated-task --relaunch");
+                if !launched {
+                    if c.popup_visible {
+                        c.start_focus_watcher(&app, &ctrl);
+                    }
+                    let msg = c
+                        .t("Запит UAC скасовано", "UAC prompt cancelled")
+                        .to_string();
+                    c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                }
+            } else if is_running_elevated() {
+                if remove_elevated_task().is_ok() {
+                    if c.config.startup {
+                        let _ = set_autostart(true);
+                    }
+                    if c.commit_config_change(&app, &ctrl, |cfg| {
+                        cfg.elevated_mode = false;
+                    }) {
+                        let msg = c
+                            .t(
+                                "Вимкнено (застосується після перезапуску)",
+                                "Disabled (takes effect after restart)",
+                            )
+                            .to_string();
+                        c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+                    }
+                }
+                c.sync_settings_props(&app);
+            } else {
+                c.focus_timer.stop();
+                let launched = launch_elevated_self("--remove-elevated-task");
+                if c.popup_visible {
+                    c.start_focus_watcher(&app, &ctrl);
+                }
+                if launched {
+                    if c.config.startup {
+                        let _ = set_autostart(true);
+                    }
+                    if c.commit_config_change(&app, &ctrl, |cfg| {
+                        cfg.elevated_mode = false;
+                    }) {
+                        let msg = c
+                            .t(
+                                "Режим Адміністратора вимкнено",
+                                "Administrator mode disabled",
+                            )
+                            .to_string();
+                        c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+                    }
+                } else {
+                    let msg = c
+                        .t("Запит UAC скасовано", "UAC prompt cancelled")
+                        .to_string();
+                    c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                }
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_toggle_disable_win_clip(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let next = !c.config.disable_win_clipboard;
+            if set_windows_clipboard_history_disabled(next)
+                && c.commit_config_change(&app, &ctrl, |cfg| {
+                    cfg.disable_win_clipboard = next;
+                })
+            {
+                let msg = if next {
+                    c.t(
+                        "Вбудований Windows Win+V вимкнено",
+                        "Built-in Windows Win+V disabled",
+                    )
+                    .to_string()
+                } else {
+                    c.t(
+                        "Вбудований Windows Win+V увімкнено",
+                        "Built-in Windows Win+V re-enabled",
+                    )
+                    .to_string()
+                };
+                c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+            }
+            c.sync_settings_props(&app);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_toggle_replace_win_emoji(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let next = !c.config.replace_win_emoji;
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.replace_win_emoji = next;
+            }) {
+                c.service.reload_hotkeys(
+                    &c.config.hotkey,
+                    &c.config.emoji_hotkey,
+                    c.config.replace_win_emoji,
+                );
+                let msg = if next {
+                    c.t(
+                        "Win+. та Win+; відкривають емодзі SparkClip",
+                        "Win+. & Win+; now open SparkClip emoji",
+                    )
+                    .to_string()
+                } else {
+                    c.t(
+                        "Системні Win+. та Win+; відновлено (для GIF)",
+                        "Restored Windows Win+. & Win+; (for GIFs)",
+                    )
+                    .to_string()
+                };
+                c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_open_admin_tip_settings(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            c.config.dismissed_admin_tip = true;
+            let _ = c.config.save_implicit();
+            app.set_show_admin_tip(false);
+            c.config.elevated_mode = is_running_elevated() || is_elevated_task_enabled();
+            c.config.startup = is_registry_autostart_enabled() || c.config.elevated_mode;
+            c.sync_settings_props(&app);
+            app.set_page("settings".into());
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_dismiss_admin_tip(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            c.config.dismissed_admin_tip = true;
+            let _ = c.config.save_implicit();
+            app.set_show_admin_tip(false);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_set_theme(move |th| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let mode = ThemeMode::from_str_lossy(th.as_str());
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.theme = mode;
+            }) {
+                c.apply_theme(&app);
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_set_material(move |mat| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let mode = MaterialMode::from_str_lossy(mat.as_str());
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.material = mode;
+            }) {
+                c.apply_theme(&app);
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_set_accent(move |acc| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let mode = AccentMode::from_str_lossy(acc.as_str());
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.accent = mode;
+            }) {
+                c.apply_theme(&app);
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_cycle_limit(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let cur = c.draft_limit.unwrap_or(c.config.history_limit);
+            let next = match cur {
+                100 => 250,
+                250 => 500,
+                500 => 1000,
+                _ => 100,
+            };
+            // Keep intermediate value strictly in draft (never save or push to workers!)
+            c.draft_limit = Some(next);
+            c.sync_settings_props_light(&app);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_cycle_days(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let cur = c.draft_days.unwrap_or(c.config.retention_days);
+            let next = match cur {
+                1 => 7,
+                7 => 30,
+                30 => 90,
+                90 => 0,
+                _ => 1,
+            };
+            // Keep intermediate value strictly in draft (never save or push to workers!)
+            c.draft_days = Some(next);
+            c.sync_settings_props_light(&app);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_toggle_passwords(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.ignore_passwords = !cfg.ignore_passwords;
+            }) {
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_add_excluded_app(move |raw| {
+            let Some(app) = weak.upgrade() else { return };
+            let exe = raw.trim();
+            let mut c = ctrl.borrow_mut();
+            if !exe.to_ascii_lowercase().ends_with(".exe")
+                || exe.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+            {
+                let msg = c
+                    .t(
+                        "Укажіть назву файлу з розширенням .exe",
+                        "Enter a filename ending in .exe",
+                    )
+                    .to_string();
+                c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                return;
+            }
+            if c.config
+                .excluded_apps
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(exe))
+            {
+                let msg = c.t("Програма вже у списку", "Already excluded").to_string();
+                c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                return;
+            }
+            let owned = exe.to_string();
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.excluded_apps.push(owned);
+            }) {
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_remove_excluded_app(move |idx| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let i = idx.max(0) as usize;
+            if i < c.config.excluded_apps.len()
+                && c.commit_config_change(&app, &ctrl, |cfg| {
+                    cfg.excluded_apps.remove(i);
+                })
+            {
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+}
+
+fn register_updater_and_diagnostics_callbacks(
+    app: &AppWindow,
+    ctrl: &Rc<RefCell<Controller>>,
+    update_mailbox: UpdateMailbox,
+) -> UpdateTimers {
+    let spawn_update_check = {
+        let weak = app.as_weak();
+        let mailbox_src = Arc::clone(&update_mailbox);
+        move |manual: bool| {
+            if manual
+                && let Some(app) = weak.upgrade()
+            {
+                app.set_update_checking(true);
+            }
+            let weak_cb = weak.clone();
+            let mailbox = Arc::clone(&mailbox_src);
+            std::thread::spawn(move || {
+                let res = fetch_latest_release();
+                if let Ok(mut g) = mailbox.lock() {
+                    *g = Some((manual, res));
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_cb.upgrade() {
+                        app.invoke_section_changed("__update_done".into());
+                    }
+                });
+            });
+        }
+    };
+
+    let startup_update_timer = Timer::default();
+    let periodic_update_timer = Timer::default();
+    {
+        let ctrl_u = Rc::clone(ctrl);
+        let do_check = spawn_update_check.clone();
+        startup_update_timer.start(TimerMode::SingleShot, Duration::from_secs(15), move || {
+            let should = {
+                let c = ctrl_u.borrow();
+                let now = Database::now_secs();
+                c.config.check_updates && (now - c.config.last_update_check >= 86_400)
+            };
+            if should {
+                do_check(false);
+            }
+        });
+    }
+    {
+        let ctrl_u = Rc::clone(ctrl);
+        let do_check = spawn_update_check.clone();
+        periodic_update_timer.start(
+            TimerMode::Repeated,
+            Duration::from_secs(6 * 3_600),
+            move || {
+                let should = {
+                    let c = ctrl_u.borrow();
+                    let now = Database::now_secs();
+                    c.config.check_updates && (now - c.config.last_update_check >= 86_400)
+                };
+                if should {
+                    do_check(false);
+                }
+            },
+        );
+    }
+
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_toggle_check_updates(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.check_updates = !cfg.check_updates;
+            }) {
+                c.sync_settings_props(&app);
+            }
+        });
+    }
+    {
+        let do_check = spawn_update_check.clone();
+        app.on_check_updates_now(move || {
+            do_check(true);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_open_update_view(move || {
+            let Some(app) = weak.upgrade() else { return };
+            ctrl.borrow().sync_settings_props(&app);
+            app.set_update_status(SharedString::default());
+            app.set_page("update".into());
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_skip_update(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if let Some(rel) = c.latest_release.clone()
+                && c.commit_config_change(&app, &ctrl, |cfg| {
+                    cfg.skipped_version = rel.version;
+                })
+            {
+                c.latest_release = None;
+                c.sync_settings_props(&app);
+                app.set_page("settings".into());
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        app.on_open_release_page(move || {
+            if let Some(ref rel) = ctrl.borrow().latest_release {
+                open_shell_path(&rel.html_url);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_report_bug(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.borrow_mut().hide_popup_window(&app);
+            }
+            let url = diagnostics::build_bug_report_url(true);
+            open_shell_path(&url);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_open_crash_log(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.borrow_mut().hide_popup_window(&app);
+            }
+            let path = Config::crash_log_path();
+            if let Some(dir) = path.parent() {
+                open_in_explorer(&dir.to_string_lossy(), Some("crash.log"));
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_install_update(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let Some(rel) = ctrl.borrow().latest_release.clone() else {
+                return;
+            };
+            app.set_update_downloading(true);
+            let downloading_msg = ctrl
+                .borrow()
+                .t(
+                    "Завантаження та перевірка SHA-256…",
+                    "Downloading & verifying SHA-256…",
+                )
+                .to_string();
+            app.set_update_status(downloading_msg.into());
+
+            let weak_cb = app.as_weak();
+            std::thread::spawn(move || {
+                let res = download_and_launch_update(&rel);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_cb.upgrade() {
+                        match res {
+                            Ok(()) => {
+                                let _ = slint::quit_event_loop();
+                            }
+                            Err(err) => {
+                                app.set_update_downloading(false);
+                                app.set_update_status(err.into());
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    UpdateTimers {
+        _startup: startup_update_timer,
+        _periodic: periodic_update_timer,
+    }
+}

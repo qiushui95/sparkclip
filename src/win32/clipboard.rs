@@ -3,6 +3,7 @@ use crate::win32::privacy::{
 };
 use crate::win32::service::service_hwnd;
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
@@ -10,9 +11,15 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
-use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
+use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
+
+/// Serializes ALL SparkClip clipboard writes through `commit_after_close()` so two
+/// concurrent SparkClip writes sharing `service_hwnd()` can never interleave.
+static CLIPBOARD_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Tracks SparkClip's own clipboard writes precisely via Windows clipboard sequence number
 /// (never suppresses the first user copy after startup or subsequent external copies).
@@ -20,8 +27,66 @@ static SELF_WRITE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HAS_SELF_SEQ: AtomicBool = AtomicBool::new(false);
 static LAST_SELF_SEQ: AtomicU32 = AtomicU32::new(0);
 
+/// Monotonic boundary sequence set on Clear / Resume so queued Windows `WM_CLIPBOARDUPDATE`
+/// messages from BEFORE Clear or BEFORE Resume are dropped cleanly.
+static BOUNDARY_LOCK: Mutex<Option<u32>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardWriteOutcome {
+    /// Write succeeded and SparkClip still owned the clipboard after `CloseClipboard()`.
+    Written(u32),
+    /// Write succeeded, but another process took ownership before `commit_after_close()`.
+    /// Callers MUST NOT fall back to writing text or synthesize `Ctrl+V`.
+    LostOwnership,
+    /// Precondition failed (e.g. newer paste generation started or clipboard changed).
+    Cancelled,
+    /// Opening clipboard, allocating memory, or `SetClipboardData` failed.
+    Failed,
+}
+
+impl ClipboardWriteOutcome {
+    pub fn is_written(self) -> bool {
+        matches!(self, Self::Written(_))
+    }
+}
+
 fn should_suppress_sequence(active: bool, has_seq: bool, last_seq: u32, current_seq: u32) -> bool {
     active || (has_seq && current_seq == last_seq)
+}
+
+/// Returns `true` if `current_seq` is at or before `boundary_seq` in modular `u32` space.
+fn should_drop_for_boundary(boundary: Option<u32>, current_seq: u32) -> bool {
+    let Some(b) = boundary else {
+        return false;
+    };
+    let forward_delta = current_seq.wrapping_sub(b);
+    forward_delta == 0 || forward_delta >= 0x8000_0000
+}
+
+/// Records the current clipboard sequence as a capture boundary (used on Clear and Resume).
+/// Any `WM_CLIPBOARDUPDATE` whose clipboard snapshot has `seq <= boundary` is ignored.
+pub fn mark_capture_boundary(seq: u32) {
+    let mut guard = BOUNDARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(seq);
+}
+
+/// Checks if `cur_seq` is blocked by the Clear/Resume boundary. Once a genuinely newer
+/// external sequence advances past the boundary, clears the boundary automatically.
+pub fn is_seq_blocked_by_boundary(cur_seq: u32) -> bool {
+    let mut guard = BOUNDARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if should_drop_for_boundary(*guard, cur_seq) {
+        return true;
+    }
+    if guard.is_some() {
+        *guard = None;
+    }
+    false
+}
+
+pub fn is_current_clipboard_blocked_by_boundary() -> bool {
+    let cur = current_clipboard_seq();
+    let guard = BOUNDARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    should_drop_for_boundary(*guard, cur)
 }
 
 pub fn is_self_capture_suppressed() -> bool {
@@ -32,6 +97,19 @@ pub fn is_self_capture_suppressed() -> bool {
         LAST_SELF_SEQ.load(Ordering::SeqCst),
         cur,
     )
+}
+
+fn is_still_owner(
+    expected_owner: Option<isize>,
+    actual_owner: Option<isize>,
+    pre_close_seq: u32,
+    post_close_seq: u32,
+) -> bool {
+    match expected_owner {
+        Some(our_hwnd) => actual_owner == Some(our_hwnd),
+        // Without a dedicated owner HWND, fail closed unless owner is still unset AND seq didn't move.
+        None => actual_owner.is_none() && post_close_seq == pre_close_seq,
+    }
 }
 
 struct SelfWriteGuard {
@@ -51,22 +129,25 @@ impl SelfWriteGuard {
     /// Finalizes a completed clipboard write AFTER `CloseClipboard()` so any Windows
     /// synthesized formats (e.g. `CF_TEXT` / `CF_OEMTEXT` added during `CloseClipboard`)
     /// are reflected in the final sequence number, while verifying via `GetClipboardOwner()`
-    /// that no external process replaced our clipboard entry in between.
-    fn commit_after_close(mut self, owner: Option<HWND>, pre_close_seq: u32) -> Option<u32> {
+    /// (serialized by `CLIPBOARD_WRITE_LOCK`) that no external process replaced our entry.
+    fn commit_after_close(mut self, owner: Option<HWND>, pre_close_seq: u32) -> ClipboardWriteOutcome {
         let post_seq = unsafe { GetClipboardSequenceNumber() };
-        let still_ours = match owner {
-            Some(our_hwnd) => unsafe { GetClipboardOwner().ok() == Some(our_hwnd) },
-            None => post_seq.wrapping_sub(pre_close_seq) <= 3,
+        let expected_raw = owner.filter(|h| !h.0.is_null()).map(|h| h.0 as isize);
+        let actual_raw = unsafe {
+            GetClipboardOwner()
+                .ok()
+                .filter(|h| !h.0.is_null())
+                .map(|h| h.0 as isize)
         };
-        if still_ours {
+        if is_still_owner(expected_raw, actual_raw, pre_close_seq, post_seq) {
             LAST_SELF_SEQ.store(post_seq, Ordering::SeqCst);
             HAS_SELF_SEQ.store(true, Ordering::SeqCst);
             self.committed = true;
             SELF_WRITE_ACTIVE.store(false, Ordering::SeqCst);
-            Some(post_seq)
+            ClipboardWriteOutcome::Written(post_seq)
         } else {
             SELF_WRITE_ACTIVE.store(false, Ordering::SeqCst);
-            None
+            ClipboardWriteOutcome::LostOwnership
         }
     }
 
@@ -101,7 +182,7 @@ fn open_clipboard_with_retry(owner: Option<HWND>) -> bool {
 }
 
 pub fn read_clipboard(ignore_passwords: bool, excluded_apps: &[String]) -> Option<ClipboardPayload> {
-    if is_self_capture_suppressed() {
+    if is_self_capture_suppressed() || is_current_clipboard_blocked_by_boundary() {
         return None;
     }
 
@@ -109,10 +190,11 @@ pub fn read_clipboard(ignore_passwords: bool, excluded_apps: &[String]) -> Optio
         return None;
     }
 
-    // Re-check suppression and inspect clipboard owner WHILE holding the clipboard lock
-    // so owner + privacy markers + payload all belong to the exact same clipboard snapshot.
+    // Re-check suppression, Clear/Resume boundary, and clipboard owner WHILE holding the
+    // clipboard lock so owner + privacy markers + payload all belong to the exact same snapshot.
     let result = unsafe {
-        if is_self_capture_suppressed() {
+        let cur_seq = GetClipboardSequenceNumber();
+        if is_self_capture_suppressed() || is_seq_blocked_by_boundary(cur_seq) {
             None
         } else {
             let (exe, friendly_app) = clipboard_source_app_info();
@@ -238,10 +320,11 @@ unsafe fn read_hdrop() -> Option<Vec<String>> {
     }
 }
 
-pub fn write_text(text: &str) -> Option<u32> {
+pub fn write_text(text: &str) -> ClipboardWriteOutcome {
+    let _write_lock = CLIPBOARD_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let owner = service_hwnd();
     if !open_clipboard_with_retry(owner) {
-        return None;
+        return ClipboardWriteOutcome::Failed;
     }
     let guard = SelfWriteGuard::begin();
     let pre_seq = unsafe {
@@ -278,33 +361,45 @@ pub fn write_text(text: &str) -> Option<u32> {
         Some(seq) => guard.commit_after_close(owner, seq),
         None => {
             guard.cancel();
-            None
+            ClipboardWriteOutcome::Failed
         }
     }
 }
 
-pub fn write_dib(dib: &[u8]) -> Option<u32> {
-    write_dib_inner(dib, None)
+pub fn write_dib(dib: &[u8]) -> ClipboardWriteOutcome {
+    write_dib_inner(dib, None, || true)
 }
 
-/// Writes a DIB image ONLY if the clipboard sequence number still matches `expected_seq`
-/// (prevents a slow async PNG decode from overwriting newer user copies).
-pub fn write_dib_if_seq_unchanged(dib: &[u8], expected_seq: u32) -> Option<u32> {
-    write_dib_inner(dib, Some(expected_seq))
+/// Writes a DIB image ONLY if `is_still_current()` remains true AND the clipboard sequence
+/// still matches `expected_seq` inside both `CLIPBOARD_WRITE_LOCK` and `OpenClipboard()`.
+pub fn write_dib_if_ready(
+    dib: &[u8],
+    expected_seq: u32,
+    is_still_current: impl Fn() -> bool,
+) -> ClipboardWriteOutcome {
+    write_dib_inner(dib, Some(expected_seq), is_still_current)
 }
 
-fn write_dib_inner(dib: &[u8], expected_seq: Option<u32>) -> Option<u32> {
+fn write_dib_inner(
+    dib: &[u8],
+    expected_seq: Option<u32>,
+    is_still_current: impl Fn() -> bool,
+) -> ClipboardWriteOutcome {
+    let _write_lock = CLIPBOARD_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_still_current() {
+        return ClipboardWriteOutcome::Cancelled;
+    }
     let owner = service_hwnd();
     if !open_clipboard_with_retry(owner) {
-        return None;
+        return ClipboardWriteOutcome::Failed;
     }
-    if let Some(exp) = expected_seq
-        && unsafe { GetClipboardSequenceNumber() } != exp
+    if !is_still_current()
+        || expected_seq.is_some_and(|exp| unsafe { GetClipboardSequenceNumber() } != exp)
     {
         unsafe {
             let _ = CloseClipboard();
         }
-        return None;
+        return ClipboardWriteOutcome::Cancelled;
     }
     let guard = SelfWriteGuard::begin();
     let pre_seq = unsafe {
@@ -339,18 +434,19 @@ fn write_dib_inner(dib: &[u8], expected_seq: Option<u32>) -> Option<u32> {
         Some(seq) => guard.commit_after_close(owner, seq),
         None => {
             guard.cancel();
-            None
+            ClipboardWriteOutcome::Failed
         }
     }
 }
 
-pub fn write_files(paths: &[String]) -> Option<u32> {
+pub fn write_files(paths: &[String]) -> ClipboardWriteOutcome {
     if paths.is_empty() {
-        return None;
+        return ClipboardWriteOutcome::Failed;
     }
+    let _write_lock = CLIPBOARD_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let owner = service_hwnd();
     if !open_clipboard_with_retry(owner) {
-        return None;
+        return ClipboardWriteOutcome::Failed;
     }
     let guard = SelfWriteGuard::begin();
     let pre_seq = unsafe {
@@ -409,7 +505,7 @@ pub fn write_files(paths: &[String]) -> Option<u32> {
         Some(seq) => guard.commit_after_close(owner, seq),
         None => {
             guard.cancel();
-            None
+            ClipboardWriteOutcome::Failed
         }
     }
 }
@@ -420,13 +516,37 @@ mod tests {
 
     #[test]
     fn sequence_suppression_never_drops_first_copy_or_external_copies() {
-        // Fresh startup: no self-write yet, even if sequence is 0
         assert!(!should_suppress_sequence(false, false, 0, 0));
-        // Mid-write: suppressed
         assert!(should_suppress_sequence(true, false, 0, 12));
-        // Exact self-write sequence: suppressed
         assert!(should_suppress_sequence(false, true, 42, 42));
-        // Immediately following external copy (seq incremented): NOT suppressed
         assert!(!should_suppress_sequence(false, true, 42, 43));
+    }
+
+    #[test]
+    fn ownership_verification_rejects_external_takeover_and_avoids_seq_heuristic() {
+        // Same service HWND even when CloseClipboard synthesized formats (post_seq > pre_seq)
+        assert!(is_still_owner(Some(100), Some(100), 10, 12));
+        // Another app took clipboard ownership
+        assert!(!is_still_owner(Some(100), Some(200), 10, 11));
+        assert!(!is_still_owner(Some(100), None, 10, 10));
+        // Without owner HWND: fail closed on ANY sequence change (no <= 3 heuristic!)
+        assert!(is_still_owner(None, None, 10, 10));
+        assert!(!is_still_owner(None, None, 10, 11));
+        assert!(!is_still_owner(None, Some(200), 10, 10));
+    }
+
+    #[test]
+    fn capture_boundary_blocks_queued_messages_including_u32_wraparound() {
+        assert!(!should_drop_for_boundary(None, 50));
+        // Equal or earlier sequence -> blocked
+        assert!(should_drop_for_boundary(Some(50), 50));
+        assert!(should_drop_for_boundary(Some(50), 49));
+        // Strictly newer sequence -> allowed
+        assert!(!should_drop_for_boundary(Some(50), 51));
+        // u32::MAX wrap-around
+        assert!(should_drop_for_boundary(Some(u32::MAX), u32::MAX));
+        assert!(should_drop_for_boundary(Some(u32::MAX), u32::MAX - 1));
+        assert!(!should_drop_for_boundary(Some(u32::MAX), 0));
+        assert!(!should_drop_for_boundary(Some(u32::MAX), 1));
     }
 }

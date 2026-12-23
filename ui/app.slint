@@ -127,6 +127,7 @@ export component AppWindow inherits Window {
     in-out property <string> type-filter: "all";
     in-out property <int> selected-index: 0;
     in-out property <bool> paused: false;
+    in-out property <bool> safe-mode: false;
     in-out property <bool> pointer-active: true;
     in-out property <length> list-scroll-y: 0px;
     in-out property <length> picker-scroll-y: 0px;
@@ -139,10 +140,11 @@ export component AppWindow inherits Window {
     in property <int> clips-total-count: 0;
     in property <length> clips-virtual-height: 0px;
     in property <length> clips-virtual-offset-y: 0px;
+    in property <string> selected-clip-id: "";
     in property <string> selected-clip-kind: "";
     in property <bool> selected-clip-is-json: false;
     in property <bool> selected-clip-pinned: false;
-    in-out property <int> context-clip-id: -1;
+    in-out property <string> context-clip-id: "";
     in-out property <string> context-clip-kind: "";
     in-out property <bool> context-clip-is-json: false;
     in-out property <bool> context-clip-pinned: false;
@@ -262,7 +264,7 @@ export component AppWindow inherits Window {
     callback save-image();
     callback open-item-url(int);
     callback transform-clip(int, string, bool); // (idx, kind, paste_directly)
-    callback context-action(int, string); // (clip_id, action)
+    callback context-action(string, string); // (clip_id_i64_str, action)
     callback toggle-check-updates();
     callback check-updates-now();
     callback open-update-view();
@@ -428,15 +430,15 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if ev.text == Key.F10 {
-                if ev.modifiers.shift && !root.is-picker && root.clips-total-count > 0 {
-                    root.context-clip-id = -1;
+                if ev.modifiers.shift && !root.is-picker && root.clips-total-count > 0 && root.selected-clip-id != "" {
+                    root.context-clip-id = root.selected-clip-id;
                     root.context-clip-kind = root.selected-clip-kind;
                     root.context-clip-is-json = root.selected-clip-is-json;
                     root.context-clip-pinned = root.selected-clip-pinned;
                     root.context-x = 180px;
                     root.context-y = 140px;
                     root.active-overlay = "context";
-                } else {
+                } else if !ev.modifiers.shift {
                     root.active-overlay = "more";
                 }
                 return accept;
@@ -768,11 +770,12 @@ export component AppWindow inherits Window {
 
                         Text {
                             horizontal-stretch: 1;
-                            text: I18n.recording-paused;
+                            text: root.safe-mode ? I18n.safe-mode-paused : I18n.recording-paused;
                             font-family: Theme.ui-font;
                             font-size: 13px;
                             color: Theme.warning;
                             vertical-alignment: center;
+                            overflow: elide;
                         }
 
                         Rectangle {
@@ -784,7 +787,7 @@ export component AppWindow inherits Window {
                                 padding-left: 8px;
                                 padding-right: 8px;
                                 Text {
-                                    text: I18n.resume;
+                                    text: root.safe-mode ? I18n.safe-mode-confirm : I18n.resume;
                                     font-family: Theme.ui-font;
                                     font-size: 13px;
                                     font-weight: Theme.medium;
@@ -908,7 +911,7 @@ export component AppWindow inherits Window {
                                 delete-clicked => { root.delete-clip(clip.real-index); }
                                 context-requested(mx, my) => {
                                     root.select-index(clip.real-index);
-                                    root.context-clip-id = clip.id;
+                                    root.context-clip-id = clip.clip-id;
                                     root.context-clip-kind = clip.kind;
                                     root.context-clip-is-json = clip.is-json;
                                     root.context-clip-pinned = clip.pinned;
@@ -1381,7 +1384,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if root.active-overlay == "context" && (root.context-clip-id > 0 || (root.clips-total-count > 0 && root.selected-index >= 0 && root.selected-index < root.clips-total-count)): ItemContextMenuOverlay {
+            if root.active-overlay == "context" && root.context-clip-id != "": ItemContextMenuOverlay {
                 anchor-x: root.context-x;
                 anchor-y: root.context-y;
                 is-image: root.context-clip-kind == "image";

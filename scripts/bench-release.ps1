@@ -24,6 +24,8 @@ New-Item -ItemType Directory -Force -Path $dataDir, $configDir | Out-Null
 @"
 history_limit = 1000
 retention_days = 0
+ignore_passwords = true
+excluded_apps = []
 check_updates = false
 "@ | Set-Content -Path (Join-Path $configDir "config.toml") -Encoding UTF8
 
@@ -33,7 +35,15 @@ function Extract-Metric([string[]]$Lines, [string]$Key) {
             return $Matches[1]
         }
     }
-    return "n/a"
+    return $null
+}
+
+function Format-Check([Nullable[double]]$Val, [double]$Budget, [bool]$Inclusive = $false) {
+    if ($null -eq $Val) { return "FAIL" }
+    if ($Inclusive) {
+        return $(if ($Val -le $Budget) { "PASS" } else { "FAIL" })
+    }
+    return $(if ($Val -lt $Budget) { "PASS" } else { "FAIL" })
 }
 
 $prevSeed = $env:SPARKCLIP_BENCH_SEED_DIR
@@ -64,12 +74,25 @@ try {
         throw "stress_1000_items_regression failed with exit code $testExit"
     }
 
-    $dbLoadMs   = Extract-Metric $testLines "STRESS_1000_DB_LOAD_MS"
-    $sumRamKb   = Extract-Metric $testLines "STRESS_1000_SUMMARIES_RAM_KB"
-    $deepMs     = Extract-Metric $testLines "STRESS_1000_DEEP_SEARCH_MS"
-    $cyrMs      = Extract-Metric $testLines "STRESS_1000_CYRILLIC_SEARCH_MS"
-    $decode4kMs = Extract-Metric $testLines "STRESS_4K_PNG_DECODE_MS"
-    $maxMounted = Extract-Metric $testLines "STRESS_1000_MAX_MOUNTED_ROWS"
+    $dbLoadRaw   = Extract-Metric $testLines "STRESS_1000_DB_LOAD_MS"
+    $sumRamRaw   = Extract-Metric $testLines "STRESS_1000_SUMMARIES_RAM_KB"
+    $deepRaw     = Extract-Metric $testLines "STRESS_1000_DEEP_SEARCH_MS"
+    $cyrRaw      = Extract-Metric $testLines "STRESS_1000_CYRILLIC_SEARCH_MS"
+    $decode4kRaw = Extract-Metric $testLines "STRESS_4K_PNG_DECODE_MS"
+    $maxMntRaw   = Extract-Metric $testLines "STRESS_1000_MAX_MOUNTED_ROWS"
+
+    [Nullable[double]]$dbLoadVal = if ($dbLoadRaw) { [double]$dbLoadRaw } else { $null }
+    [Nullable[double]]$sumRamVal = if ($sumRamRaw) { [double]$sumRamRaw } else { $null }
+    [Nullable[double]]$deepVal   = if ($deepRaw)   { [double]$deepRaw }   else { $null }
+    [Nullable[double]]$cyrVal    = if ($cyrRaw)    { [double]$cyrRaw }    else { $null }
+    [Nullable[double]]$maxMntVal = if ($maxMntRaw) { [double]$maxMntRaw } else { $null }
+
+    $dbLoadMs   = if ($dbLoadRaw)   { $dbLoadRaw }   else { "n/a" }
+    $sumRamKb   = if ($sumRamRaw)   { $sumRamRaw }   else { "n/a" }
+    $deepMs     = if ($deepRaw)     { $deepRaw }     else { "n/a" }
+    $cyrMs      = if ($cyrRaw)      { $cyrRaw }      else { "n/a" }
+    $decode4kMs = if ($decode4kRaw) { $decode4kRaw } else { "n/a" }
+    $maxMounted = if ($maxMntRaw)   { $maxMntRaw }   else { "n/a" }
 
     $dbMb = [math]::Round((Get-Item (Join-Path $dataDir "history.db")).Length / 1MB, 2)
 
@@ -103,6 +126,11 @@ try {
     if ($exeMb -gt $MaxExeMb) { $failures += "EXE size ${exeMb} MB > ${MaxExeMb} MB" }
     if ($privMb -gt $MaxIdleRamMb) { $failures += "Idle Private RAM ${privMb} MB > ${MaxIdleRamMb} MB" }
     if ($idleCpuMs -gt $MaxIdleCpuMs) { $failures += "2s Idle CPU ${idleCpuMs} ms > ${MaxIdleCpuMs} ms" }
+    if ($null -eq $dbLoadVal -or $dbLoadVal -ge 250.0) { $failures += "list_summaries() ${dbLoadMs} ms >= 250 ms" }
+    if ($null -eq $sumRamVal -or $sumRamVal -ge 1024.0) { $failures += "Summaries RAM ${sumRamKb} KB >= 1024 KB" }
+    if ($null -eq $deepVal -or $deepVal -ge 100.0) { $failures += "ASCII deep search ${deepMs} ms >= 100 ms" }
+    if ($null -eq $cyrVal -or $cyrVal -ge 100.0) { $failures += "Cyrillic 100KB deep search ${cyrMs} ms >= 100 ms" }
+    if ($null -eq $maxMntVal -or $maxMntVal -gt 25.0) { $failures += "Simulated mounted rows ${maxMounted} > 25" }
 
     $statusText = if ($failures.Count -eq 0) { "PASS" } else { "FAIL (" + ($failures -join "; ") + ")" }
 
@@ -111,16 +139,16 @@ try {
 
 | Metric | Measured | Budget | Status |
 |---|---:|---:|---|
-| Binary size (``sparkclip.exe``) | ${exeMb} MB | <= ${MaxExeMb} MB | $(if ($exeMb -le $MaxExeMb) { "PASS" } else { "FAIL" }) |
-| Idle Private RAM (1000 items / ${dbMb} MB DB) | ${privMb} MB | <= ${MaxIdleRamMb} MB | $(if ($privMb -le $MaxIdleRamMb) { "PASS" } else { "FAIL" }) |
-| Idle Working Set | ${wsMb} MB | - | Info |
-| 2s Idle CPU Time | ${idleCpuMs} ms | <= ${MaxIdleCpuMs} ms | $(if ($idleCpuMs -le $MaxIdleCpuMs) { "PASS" } else { "FAIL" }) |
-| ``list_summaries()`` Load (1000 items) | ${dbLoadMs} ms | < 250 ms | PASS |
-| In-RAM Summaries String Footprint | ${sumRamKb} KB | < 1024 KB | PASS |
-| Deep Search inside 100KB Blobs (ASCII) | ${deepMs} ms | < 100 ms | PASS |
-| Deep Search inside 100KB Blobs (Cyrillic) | ${cyrMs} ms | < 100 ms | PASS |
-| 4K (3840x2160) PNG -> DIB Decode | ${decode4kMs} ms | - | Info |
-| Max Mounted UI Rows (Virtualized) | ${maxMounted} / 1000 | <= 25 | PASS |
+| Binary size (``sparkclip.exe``) | ${exeMb} MB | <= ${MaxExeMb} MB | $(Format-Check $exeMb $MaxExeMb $true) |
+| Idle Private RAM (live process, 1000 items / ${dbMb} MB DB) | ${privMb} MB | <= ${MaxIdleRamMb} MB | $(Format-Check $privMb $MaxIdleRamMb $true) |
+| Idle Working Set (live process) | ${wsMb} MB | - | Info |
+| 2s Idle CPU Time (live process) | ${idleCpuMs} ms | <= ${MaxIdleCpuMs} ms | $(Format-Check $idleCpuMs $MaxIdleCpuMs $true) |
+| ``list_summaries()`` Load (measured SQLite, 1000 items) | ${dbLoadMs} ms | < 250 ms | $(Format-Check $dbLoadVal 250.0 $false) |
+| In-RAM Summaries String Footprint (measured Rust structs) | ${sumRamKb} KB | < 1024 KB | $(Format-Check $sumRamVal 1024.0 $false) |
+| Deep Search inside 100KB Blobs (ASCII, measured SQLite) | ${deepMs} ms | < 100 ms | $(Format-Check $deepVal 100.0 $false) |
+| Deep Search inside >=100KB Blob (Cyrillic, measured SQLite) | ${cyrMs} ms | < 100 ms | $(Format-Check $cyrVal 100.0 $false) |
+| 4K (3840x2160) PNG -> DIB Decode (measured Rust codec) | ${decode4kMs} ms | - | Info |
+| Max Mounted UI Rows (viewport math simulation) | ${maxMounted} / 1000 | <= 25 | $(Format-Check $maxMntVal 25.0 $true) |
 
 Overall budget check: **${statusText}**
 "@

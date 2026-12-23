@@ -36,6 +36,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=force
 RestartApplications=yes
 ShowLanguageDialog=auto
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
+UsePreviousLanguage=yes
 
 [Languages]
 ; English MUST be first so it is the default installer language

@@ -1,4 +1,5 @@
 use crate::storage::classifier::{classify_text, ClipKind};
+use crate::storage::image_lifecycle::normalize_image_key;
 use crate::transform::is_valid_json;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -350,6 +351,59 @@ impl Database {
         rows.collect()
     }
 
+    pub fn has_pending_search_norm_backfill(&self) -> rusqlite::Result<bool> {
+        let pending: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clips WHERE length(text_content) > 512 AND search_norm = '')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(pending != 0)
+    }
+
+    /// Backfills up to `batch_size` legacy rows (>512 chars with empty `search_norm`)
+    /// strictly after `after_id` using an ID cursor so callers can release the DB lock
+    /// between batches without re-scanning from the start.
+    pub fn backfill_search_norm_batch(
+        &self,
+        after_id: i64,
+        batch_size: usize,
+    ) -> rusqlite::Result<Option<i64>> {
+        let batch: Vec<(i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, text_content FROM clips
+                 WHERE id > ?1 AND length(text_content) > 512 AND search_norm = ''
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![after_id, batch_size as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        let Some(&(last_id, _)) = batch.last() else {
+            return Ok(None);
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut upd = tx.prepare("UPDATE clips SET search_norm = ?1 WHERE id = ?2")?;
+            for (id, txt) in batch {
+                let norm = crate::search::fuzzy::normalize(&txt);
+                upd.execute(params![norm, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(last_id))
+    }
+
+    /// Pure read-only deep search across long (>512 char) records.
+    /// - Scans pre-normalized `search_norm` rows directly in SQLite (~5 ms).
+    /// - Falls back in-memory for any still-unmigrated legacy rows (`search_norm = ''`)
+    ///   without writing to SQLite, so deep search never stalls on write locks and
+    ///   continues working even on a read-only database or full disk.
     pub fn search_deep_ids(&self, query_lower: &str) -> rusqlite::Result<HashSet<i64>> {
         let norm_query = crate::search::fuzzy::normalize(query_lower.trim());
         if norm_query.is_empty() {
@@ -360,43 +414,34 @@ impl Database {
             return Ok(HashSet::new());
         }
 
-        // Bounded batched backfill (25 rows per transaction) for legacy v0.1.3 rows >512 chars
-        loop {
-            let batch: Vec<(i64, String)> = {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, text_content FROM clips WHERE length(text_content) > 512 AND search_norm = '' LIMIT 25",
-                )?;
-                let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row?);
-                }
-                out
-            };
-            if batch.is_empty() {
-                break;
-            }
-            let tx = self.conn.unchecked_transaction()?;
-            {
-                let mut upd = tx.prepare("UPDATE clips SET search_norm = ?1 WHERE id = ?2")?;
-                for (id, txt) in batch {
-                    let norm = crate::search::fuzzy::normalize(&txt);
-                    upd.execute(params![norm, id])?;
-                }
-            }
-            tx.commit()?;
-        }
-
-        // Fast indexed SQLite scan over pre-normalized Unicode text (handles Cyrillic + apostrophes in ~5 ms)
-        let mut sql = String::from("SELECT id FROM clips WHERE length(text_content) > 512");
+        // 1. Fast indexed SQLite scan over pre-normalized Unicode text
+        let mut sql =
+            String::from("SELECT id FROM clips WHERE length(text_content) > 512 AND search_norm != ''");
         for idx in 1..=terms.len() {
             sql.push_str(&format!(" AND instr(search_norm, ?{idx}) > 0"));
         }
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(terms.iter()), |r| {
-            r.get::<_, i64>(0)
-        })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        let mut hits: HashSet<i64> = stmt
+            .query_map(rusqlite::params_from_iter(terms.iter()), |r| {
+                r.get::<_, i64>(0)
+            })?
+            .filter_map(Result::ok)
+            .collect();
+
+        // 2. Read-only fallback for any legacy rows not yet backfilled by the background worker
+        let mut legacy_stmt = self.conn.prepare(
+            "SELECT id, text_content FROM clips WHERE length(text_content) > 512 AND search_norm = ''",
+        )?;
+        let legacy_rows =
+            legacy_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in legacy_rows.flatten() {
+            let norm = crate::search::fuzzy::normalize(&row.1);
+            if terms.iter().all(|t| norm.contains(t)) {
+                hits.insert(row.0);
+            }
+        }
+
+        Ok(hits)
     }
 
     pub fn get_by_id(&self, id: i64) -> rusqlite::Result<Option<ClipRecord>> {
@@ -484,9 +529,17 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn clear_unpinned(&self) -> rusqlite::Result<usize> {
+        self.clear_unpinned_with_protected(&HashSet::new())
+    }
+
+    pub fn clear_unpinned_with_protected(
+        &self,
+        protected: &HashSet<String>,
+    ) -> rusqlite::Result<usize> {
         let mut stmt = self.conn.prepare(
-            "SELECT image_path, thumb_path FROM clips WHERE pinned = 0 AND image_path IS NOT NULL",
+            "SELECT image_path, thumb_path FROM clips WHERE pinned = 0 AND (image_path IS NOT NULL OR thumb_path IS NOT NULL)",
         )?;
         let paths: Vec<(Option<String>, Option<String>)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -495,17 +548,22 @@ impl Database {
 
         let removed = self.conn.execute("DELETE FROM clips WHERE pinned = 0", [])?;
         for (full, thumb) in paths {
-            if let Some(p) = full {
-                let _ = fs::remove_file(p);
-            }
-            if let Some(p) = thumb {
-                let _ = fs::remove_file(p);
-            }
+            self.delete_image_pair_if_unreferenced(full.as_deref(), thumb.as_deref(), protected);
         }
         Ok(removed)
     }
 
+    #[cfg(test)]
     pub fn prune(&self, limit: usize, retention_days: u32) -> rusqlite::Result<usize> {
+        self.prune_with_protected(limit, retention_days, &HashSet::new())
+    }
+
+    pub fn prune_with_protected(
+        &self,
+        limit: usize,
+        retention_days: u32,
+        protected: &HashSet<String>,
+    ) -> rusqlite::Result<usize> {
         let mut removed = 0usize;
 
         if retention_days > 0 {
@@ -520,12 +578,7 @@ impl Database {
 
             for (id, full, thumb) in expired {
                 self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
-                if let Some(p) = full {
-                    let _ = fs::remove_file(p);
-                }
-                if let Some(p) = thumb {
-                    let _ = fs::remove_file(p);
-                }
+                self.delete_image_pair_if_unreferenced(full.as_deref(), thumb.as_deref(), protected);
                 removed += 1;
             }
         }
@@ -544,12 +597,7 @@ impl Database {
 
             for (id, full, thumb) in excess {
                 self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
-                if let Some(p) = full {
-                    let _ = fs::remove_file(p);
-                }
-                if let Some(p) = thumb {
-                    let _ = fs::remove_file(p);
-                }
+                self.delete_image_pair_if_unreferenced(full.as_deref(), thumb.as_deref(), protected);
                 removed += 1;
             }
         }
@@ -569,40 +617,77 @@ impl Database {
         total
     }
 
+    pub fn delete_image_pair_if_unreferenced(
+        &self,
+        image_path: Option<&str>,
+        thumb_path: Option<&str>,
+        protected: &HashSet<String>,
+    ) {
+        if let Some(p) = image_path {
+            let is_protected = normalize_image_key(p).is_some_and(|k| protected.contains(&k));
+            if !is_protected {
+                let count: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM clips WHERE image_path = ?1",
+                        params![p],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                if count == 0 {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        if let Some(p) = thumb_path {
+            let is_protected = normalize_image_key(p).is_some_and(|k| protected.contains(&k));
+            if !is_protected {
+                let count: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM clips WHERE thumb_path = ?1",
+                        params![p],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                if count == 0 {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn cleanup_image_files_if_unreferenced(&self, rec: &ClipRecord) {
-        if let Some(ref p) = rec.image_path {
-            let count: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM clips WHERE image_path = ?1",
-                    params![p],
-                    |r| r.get(0),
-                )
-                .unwrap_or(1);
-            if count == 0 {
-                let _ = fs::remove_file(p);
-            }
-        }
-        if let Some(ref p) = rec.thumb_path {
-            let count: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM clips WHERE thumb_path = ?1",
-                    params![p],
-                    |r| r.get(0),
-                )
-                .unwrap_or(1);
-            if count == 0 {
-                let _ = fs::remove_file(p);
-            }
-        }
+        self.cleanup_image_files_if_unreferenced_with_protected(rec, &HashSet::new());
+    }
+
+    pub fn cleanup_image_files_if_unreferenced_with_protected(
+        &self,
+        rec: &ClipRecord,
+        protected: &HashSet<String>,
+    ) {
+        self.delete_image_pair_if_unreferenced(
+            rec.image_path.as_deref(),
+            rec.thumb_path.as_deref(),
+            protected,
+        );
+    }
+
+    #[cfg(test)]
+    pub fn cleanup_orphaned_images(&self) -> rusqlite::Result<usize> {
+        self.cleanup_orphaned_images_with_protected(&HashSet::new())
     }
 
     /// Fail-closed orphan PNG cleanup:
     /// - Aborts with `Err` and deletes NOTHING if reading live rows from SQLite fails.
     /// - Skips deletion if the DB is completely empty (guards against unexpected DB recreation).
+    /// - Respects `protected` filenames (active workers & Undo buffer).
     /// - Only touches SparkClip-owned `img_*.png` files, never foreign user PNGs.
-    pub fn cleanup_orphaned_images(&self) -> rusqlite::Result<usize> {
+    pub fn cleanup_orphaned_images_with_protected(
+        &self,
+        protected: &HashSet<String>,
+    ) -> rusqlite::Result<usize> {
         let total_rows: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM clips", [], |r| r.get(0))?;
@@ -610,7 +695,7 @@ impl Database {
             return Ok(0);
         }
 
-        let mut live: HashSet<String> = HashSet::new();
+        let mut live: HashSet<String> = protected.clone();
         let mut stmt = self.conn.prepare(
             "SELECT image_path, thumb_path FROM clips WHERE image_path IS NOT NULL OR thumb_path IS NOT NULL",
         )?;
@@ -875,14 +960,31 @@ mod tests {
             assert!(search_ms < 100.0, "Release deep search took {search_ms:.2} ms");
         }
 
-        // Measure real Cyrillic deep search with apostrophe normalization on the same 1000-item DB
-        let cyr_blob = format!("{} ПОЛУМ’Я_МАРКЕР_999", "текст ".repeat(180));
+        // Measure real Cyrillic deep search with apostrophe normalization on a >= 100 KiB blob
+        let cyr_pad = "український текст для тестування швидкого пошуку в буфері обміну. ".repeat(900);
+        let cyr_blob = format!("{cyr_pad}\nПОЛУМ’Я_МАРКЕР_999");
+        assert!(
+            cyr_blob.len() >= 100 * 1024,
+            "Cyrillic benchmark blob must be >= 100 KiB, got {} bytes",
+            cyr_blob.len()
+        );
         let cyr_id = db.insert_text(&cyr_blob, "Notepad").unwrap();
         let t_cyr = Instant::now();
         let cyr_hits = db.search_deep_ids("полум'я_маркер_999").unwrap();
         let cyr_ms = t_cyr.elapsed().as_secs_f64() * 1000.0;
         println!("STRESS_1000_CYRILLIC_SEARCH_MS={cyr_ms:.2}");
         assert!(cyr_hits.contains(&cyr_id));
+        if cfg!(debug_assertions) {
+            assert!(
+                cyr_ms < 250.0,
+                "Debug Cyrillic deep search took {cyr_ms:.2} ms"
+            );
+        } else {
+            assert!(
+                cyr_ms < 100.0,
+                "Release Cyrillic deep search took {cyr_ms:.2} ms"
+            );
+        }
         let _ = db.delete_by_id(cyr_id);
 
         // Measure real 4K (3840x2160) PNG -> DIB decode latency used on async screenshot paste
@@ -1044,8 +1146,26 @@ mod tests {
         let db = Database::open(&db_path, &img_dir).unwrap();
         let summaries = db.list_summaries().unwrap();
         assert_eq!(summaries.len(), 2);
+        assert!(db.has_pending_search_norm_backfill().unwrap());
 
-        // Batched lazy backfill finds legacy uppercase Cyrillic past char 512
+        // Deep search works IMMEDIATELY even when DB is read-only (PRAGMA query_only = ON)
+        db.conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+        let ro_hits = db.search_deep_ids("полум'я від v013").unwrap();
+        assert_eq!(ro_hits.len(), 1, "Deep search must succeed on read-only DB");
+        db.conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
+
+        // Cursor-based background backfill migrates legacy rows cleanly and finishes
+        let mut cursor = 0i64;
+        let mut batches = 0usize;
+        while let Some(next_id) = db.backfill_search_norm_batch(cursor, 1).unwrap() {
+            assert!(next_id > cursor, "Cursor must strictly advance");
+            cursor = next_id;
+            batches += 1;
+        }
+        assert_eq!(batches, 1);
+        assert!(!db.has_pending_search_norm_backfill().unwrap());
+
+        // Post-migration indexed scan still finds the legacy Cyrillic record
         let hits = db.search_deep_ids("полум'я від v013").unwrap();
         assert_eq!(hits.len(), 1);
 
