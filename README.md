@@ -30,7 +30,7 @@ Ultra-fast clipboard history, pinned snippets, offline image OCR, smart text tra
 
 ## Why SparkClip?
 
-Windows 11's built-in `Win + V` host (`TextInputHost.exe` + `cbdhsvc`) routinely consumes **450–930 MB RAM** and hesitates every time you press the shortcut. Most alternatives pull in **Electron**, **WebView2**, or **Qt** — trading one bloated runtime for another.
+Windows 11's built-in input host (`TextInputHost.exe` + `cbdhsvc`, powering `Win + V` & `Win + .`) routinely balloons to **hundreds of MB of RAM** over a work session and hesitates every time you press the shortcut. Most alternatives pull in **Electron**, **WebView2**, or **Qt** — trading one bloated runtime for another.
 
 SparkClip is a **single standalone ~11 MB Windows binary** powered by native Win32 hooks, Direct3D 11 + DirectComposition flip-model presentation, SQLite WAL, and O(1) virtualized lists — **zero WebView2, zero `wgpu`/OpenGL bloat, zero telemetry**.
 
@@ -41,10 +41,12 @@ SparkClip is a **single standalone ~11 MB Windows binary** powered by native Win
 | Clipboard Manager | Idle Private RAM | Engine | Replaces `Win+V` | Offline Image OCR | Privacy Guard | License |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: |
 | **SparkClip** | **4–6 MB** *(5.8 MB @ 1,000 items)* | **Rust + Slint + Win32 DirectComposition** | Yes (+ optional Admin UIPI mode) | **Built-in WinRT OCR** | Password + `.exe` filter | MIT |
-| Windows `Win + V` | 450–930 MB | XAML / WebView | Built-in | No | Basic | Proprietary |
+| Windows Input Host (`Win+V` / `.`) | up to 900 MB\* | XAML / WebView | Built-in | No | Basic | Proprietary |
 | Ditto | 15–35 MB | C++ / MFC | Via config | No | Yes | GPL |
 | CopyQ | 40–90 MB | C++ / Qt | Via config | Plugin | Partial | GPL |
 | EcoPaste | 90–180 MB | Tauri + WebView2 | Via config | Cloud/plugin | Yes | Apache-2.0 |
+
+<sub>*Observed warm RAM of <code>TextInputHost.exe</code> + <code>cbdhsvc</code> after active clipboard/emoji use. SparkClip idle RAM is measured via <code>scripts/bench-release.ps1</code> (1,000 items, 200 PNGs).</sub>
 
 ---
 

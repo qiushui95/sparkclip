@@ -77,7 +77,7 @@
                  Property="OPT_DISABLE_WINCLIP" CheckBoxValue="1"
                  Text="Disable built-in Windows Win+V history" />
         <Control Id="SubDisableWinClip" Type="Text" X="40" Y="116" Width="304" Height="14" Transparent="yes" NoPrefix="yes"
-                 Text="Frees ~150-900 MB RAM used by Windows TextInputHost.exe." />
+                 Text="Prevents Windows TextInputHost.exe RAM bloat." />
 
         <Control Id="ChkStartMenu" Type="CheckBox" X="24" Y="138" Width="320" Height="16"
                  Property="OPT_STARTMENU" CheckBoxValue="1"

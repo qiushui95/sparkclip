@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 290" width="760" height="290" role="img" aria-label="Idle Private RAM comparison: SparkClip 4-6 MB vs Ditto ~25 MB vs CopyQ ~65 MB vs EcoPaste ~135 MB vs Windows 11 Win+V 450-930 MB">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 290" width="760" height="290" role="img" aria-label="RAM comparison on Windows 11: SparkClip 4-6 MB idle vs Ditto ~25 MB vs CopyQ ~65 MB vs EcoPaste ~135 MB vs Windows Input Host up to 900 MB">
   <defs>
     <linearGradient id="sparkGrad" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#87C6FF"/>
@@ -13,12 +13,12 @@
   <rect x="0.5" y="0.5" width="759" height="289" rx="14" fill="url(#bgGrad)" stroke="#FFFFFF" stroke-opacity="0.12"/>
 
   <!-- Header -->
-  <text x="28" y="38" fill="#F4F6FB" font-family="Segoe UI, system-ui, sans-serif" font-size="17" font-weight="600">Idle Private RAM Usage on Windows 11</text>
-  <text x="28" y="59" fill="#9AA4B6" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">Lower is better · Background Private RAM in system tray (SparkClip measured on 1,000 items)</text>
+  <text x="28" y="38" fill="#F4F6FB" font-family="Segoe UI, system-ui, sans-serif" font-size="17" font-weight="600">Private RAM Usage on Windows 11</text>
+  <text x="28" y="59" fill="#9AA4B6" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Lower is better · SparkClip cold tray (1,000 items) vs typical warm RAM (*Win+V / emoji host)</text>
 
   <!-- Callout Pill -->
-  <rect x="568" y="24" width="164" height="32" rx="16" fill="#87C6FF" fill-opacity="0.14" stroke="#87C6FF" stroke-opacity="0.35"/>
-  <text x="650" y="45" text-anchor="middle" fill="#87C6FF" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="700">~150x lighter than Win+V</text>
+  <rect x="572" y="16" width="160" height="28" rx="14" fill="#87C6FF" fill-opacity="0.14" stroke="#87C6FF" stroke-opacity="0.35"/>
+  <text x="652" y="34.5" text-anchor="middle" fill="#87C6FF" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="700">&lt;10 MB · 0.00% CPU</text>
 
   <!-- Gridlines -->
   <line x1="210" y1="82" x2="210" y2="255" stroke="#FFFFFF" stroke-opacity="0.12"/>
@@ -48,10 +48,10 @@
   <rect x="210" y="194" width="76" height="18" rx="4" fill="#F4CC88" fill-opacity="0.72"/>
   <text x="294" y="208" fill="#F4CC88" font-family="Cascadia Code, Consolas, monospace" font-size="12.5">~135 MB</text>
 
-  <!-- Row 5: Windows 11 Win+V (~930 MB) -->
-  <text x="32" y="242" fill="#C7CDD8" font-family="Segoe UI, system-ui, sans-serif" font-size="13">Windows 11 Win + V</text>
-  <rect x="210" y="228" width="465" height="18" rx="4" fill="#FF9E9E" fill-opacity="0.78"/>
-  <text x="683" y="242" fill="#FF9E9E" font-family="Cascadia Code, Consolas, monospace" font-size="12.5" font-weight="600">450–930 MB</text>
+  <!-- Row 5: Windows Input Host (up to 900 MB*) -->
+  <text x="32" y="242" fill="#C7CDD8" font-family="Segoe UI, system-ui, sans-serif" font-size="13">Windows Win+V / .</text>
+  <rect x="210" y="228" width="420" height="18" rx="4" fill="#FF9E9E" fill-opacity="0.78"/>
+  <text x="638" y="242" fill="#FF9E9E" font-family="Cascadia Code, Consolas, monospace" font-size="12.5" font-weight="600">up to 900 MB*</text>
 
   <!-- Scale Footer -->
   <text x="210" y="274" fill="#6E788A" font-family="Cascadia Code, Consolas, monospace" font-size="11">0 MB</text>
