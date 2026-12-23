@@ -295,10 +295,21 @@ pub fn handle_cli_apply_update() -> Option<i32> {
     if !swapped {
         return Some(1);
     }
-    let _ = fs::remove_file(&backup);
     let _ = fs::remove_file(source);
-    let _ = Command::new(target).arg("--minimized").spawn();
-    Some(0)
+    match Command::new(target).arg("--minimized").spawn() {
+        Ok(_) => {
+            let _ = fs::remove_file(&backup);
+            Some(0)
+        }
+        Err(_) => {
+            // Roll back to previous working executable if the new binary fails to start
+            let _ = fs::remove_file(target);
+            if fs::rename(&backup, target).is_ok() {
+                let _ = Command::new(target).arg("--minimized").spawn();
+            }
+            Some(1)
+        }
+    }
 }
 
 fn winhttp_get_bytes(url: &str, max_bytes: usize, is_api: bool) -> Result<Vec<u8>, String> {

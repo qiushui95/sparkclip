@@ -23,12 +23,30 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $cargoToml = Get-Content -Raw "Cargo.toml"
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            Write-Error "Could not find version in Cargo.toml"
+            exit 1
+          }
+          $pkgVer = $Matches[1]
+          if ($pkgVer -ne $tagVer) {
+            Write-Error "Tag version ($tagVer) does not match Cargo.toml version ($pkgVer)"
+            exit 1
+          }
+
+      - name: Run unit tests
+        run: cargo test --locked
+
       - name: Build Windows x64 release binary (static CRT)
         shell: pwsh
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
-          cargo build --release --target x86_64-pc-windows-msvc
+          cargo build --release --locked --target x86_64-pc-windows-msvc
 
       - name: Stage portable & installer inputs
         shell: pwsh
@@ -36,6 +54,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/sparkclip.exe" "dist/sparkclip.exe"
           Copy-Item "LICENSE" "dist/LICENSE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "dist/THIRD_PARTY_NOTICES.md"
           Copy-Item "README.md" "dist/README.md"
 
       - name: Run 1000-item release benchmark
@@ -74,7 +93,7 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $ver = $tag.TrimStart('v')
-          Compress-Archive -Path "dist/sparkclip.exe","dist/LICENSE","dist/README.md" -DestinationPath "dist/sparkclip-$tag-windows-x64.zip" -Force
+          Compress-Archive -Path "dist/sparkclip.exe","dist/LICENSE","dist/THIRD_PARTY_NOTICES.md","dist/README.md" -DestinationPath "dist/sparkclip-$tag-windows-x64.zip" -Force
           $msi = "SparkClip-v$ver-x64.msi"
           $setup = "SparkClip-Setup-v$ver.exe"
           $zip = "sparkclip-$tag-windows-x64.zip"

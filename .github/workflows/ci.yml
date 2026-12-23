@@ -35,13 +35,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --locked || cargo test
+        run: cargo test --locked
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings || cargo clippy --all-targets
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build release & run 1000-item benchmark
         shell: pwsh
         run: |
-          cargo build --release --locked || cargo build --release
+          cargo build --release --locked
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bench-release.ps1 -ExePath target/release/sparkclip.exe

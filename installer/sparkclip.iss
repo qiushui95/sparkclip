@@ -68,6 +68,7 @@ Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "{cm:Add
 [Files]
 Source: "..\dist\sparkclip.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: startmenu
@@ -95,7 +96,21 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   CfgDir, CfgFile, LangCode, StartupVal, TomlText: string;
+  PrevClipVal: Cardinal;
 begin
+  if (CurStep = ssInstall) and WizardIsTaskSelected('disablewinclip') then
+  begin
+    { Record whether Windows Win+V was originally enabled before SparkClip changed it }
+    if not RegValueExists(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory') then
+    begin
+      if RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\Microsoft\Clipboard', 'EnableClipboardHistory', PrevClipVal) then
+        RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory', PrevClipVal)
+      else
+        RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory', 1);
+    end;
+    RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'DisabledWinClip', 1);
+  end;
+
   if CurStep = ssPostInstall then
   begin
     CfgDir := ExpandConstant('{userappdata}\SparkClip');
@@ -123,13 +138,20 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Msg: string;
   ResultCode: Integer;
+  DisabledByUs, PrevClipVal: Cardinal;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     { Remove optional elevated Task Scheduler task if the user enabled it }
     Exec('schtasks.exe', '/Delete /TN "SparkClipElevated" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    { Cleanly restore built-in Windows clipboard history if it was disabled }
-    RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\Microsoft\Clipboard', 'EnableClipboardHistory', 1);
+    { Restore built-in Windows clipboard history ONLY if SparkClip disabled it and it was previously enabled }
+    if RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'DisabledWinClip', DisabledByUs) and (DisabledByUs = 1) then
+    begin
+      if (not RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory', PrevClipVal)) or (PrevClipVal <> 0) then
+        RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\Microsoft\Clipboard', 'EnableClipboardHistory', 1);
+    end;
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'DisabledWinClip');
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\SparkClip\Install', 'PrevWinClipHistory');
     if not UninstallSilent then
     begin
       Msg := CustomMessage('DeleteUserData');

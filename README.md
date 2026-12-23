@@ -12,6 +12,7 @@ Ultra-fast clipboard history, pinned snippets, offline image OCR, smart text tra
 [![Idle RAM](https://img.shields.io/badge/Idle%20RAM-4--6%20MB-79DBC2?style=flat-square)](docs/assets/ram-benchmark.svg)
 [![Idle CPU](https://img.shields.io/badge/Idle%20CPU-0.00%25-87C6FF?style=flat-square)](#why-sparkclip)
 [![License: MIT](https://img.shields.io/badge/License-MIT-BAABFF?style=flat-square)](LICENSE)
+[![Built with Slint](https://img.shields.io/badge/Built%20with-Slint-2379F4?style=flat-square)](https://slint.dev/)
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/sparkclip/)
 
 [**Download Installer (Win11 x64)**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Portable EXE / ZIP**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Changelog**](CHANGELOG.md) · [**Keyboard Shortcuts**](#keyboard-shortcuts)
@@ -46,7 +47,7 @@ SparkClip is a **single standalone ~11 MB Windows binary** powered by native Win
 | CopyQ | 40–90 MB | C++ / Qt | Via config | Plugin | Partial | GPL |
 | EcoPaste | 90–180 MB | Tauri + WebView2 | Via config | Cloud/plugin | Yes | Apache-2.0 |
 
-<sub>*Observed warm RAM of <code>TextInputHost.exe</code> + <code>cbdhsvc</code> after active clipboard/emoji use. SparkClip idle RAM is measured via <code>scripts/bench-release.ps1</code> (1,000 items, 200 PNGs).</sub>
+<sub>*Observed warm RAM of Windows Input Host (<code>TextInputHost.exe</code> + <code>cbdhsvc</code>, which also serves other Windows input features) after active clipboard/emoji use. SparkClip cold-tray idle Private RAM is measured via <code>scripts/bench-release.ps1</code> on a 1,000-item / 200-PNG database.</sub>
 
 ---
 
@@ -54,7 +55,7 @@ SparkClip is a **single standalone ~11 MB Windows binary** powered by native Win
 
 - **Native `Win + V` & `Win + .` / `Win + ;` Replacement** — Low-level hook intercepts `Win + V` (clipboard) and optionally `Win + .` / `Win + ;` (emoji, plus `Alt + .`) cleanly without popping the Start Menu or waking `TextInputHost.exe`, hides instantaneously, restores focus with high-resolution waitable timers, and pastes via `SendInput` (`Enter`) or plain text (`Shift + Enter`) — with non-blocking async decoding for large PNG screenshots.
 - **Works Over Administrator Windows *(Optional)*** — By default SparkClip runs completely without admin rights. Because Windows UIPI blocks non-elevated hooks over elevated apps (Task Manager, Admin PowerShell, Argus), Settings includes an optional **Work in Administrator windows** toggle that registers a battery-safe Scheduled Task (`HighestAvailable`) after a single UAC prompt.
-- **Hardware VBlank-Paced DirectComposition UI** — `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `FrameLatencyWaitableObject` synced to your display refresh rate, lazy D3D11 init (`0` GPU objects in tray), automatic `IDXGIDevice3::Trim()` on hide, and O(1) list virtualization (~19 mounted rows even at 1,000+ items).
+- **Hardware VBlank-Paced DirectComposition UI** — `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `FrameLatencyWaitableObject` synced to your display refresh rate, lazy D3D11 init (zero GPU allocation until first open), automatic `IDXGIDevice3::Trim()` on hide, and O(1) list virtualization (~19 mounted rows even at 1,000+ items).
 - **Offline Windows 11 OCR (`Extract text`)** — Press `Space` on any copied screenshot to extract Ukrainian/English text offline using Windows' native `Media.Ocr` engine with **zero bundled ML weights**, then edit or paste immediately. Save any clip as PNG via `Ctrl + S`.
 - **Smart Auto-Classification & Live Swatches** — Automatically separates plain text, code (`Rust`, `TypeScript`, `Python`, `PowerShell`, `CSS`, `SQL`, `JSON`, `HTML`), URLs (domain + muted path), colors (`#HEX`, `rgb()`, `hsl()` with circular color swatch), screenshots (async PNG thumbnails), and Explorer files (`CF_HDROP`).
 - **1-Click Text Transforms** — Trim/clean whitespace, `UPPERCASE`, `lowercase`, `JSON Pretty-Print`, or open URLs directly from the right-click context menu or Quick Preview.
@@ -115,6 +116,6 @@ The standalone executable (importing Windows system DLLs only) is built at `targ
 
 ## Credits & License
 
-- Built with [**Slint**](https://slint.dev/) UI toolkit.
-- Country flag SVGs from [**flag-icons**](https://github.com/lipis/flag-icons) (MIT).
+- Built with [**Slint**](https://slint.dev/) UI toolkit (Royalty-free 2.0 attribution).
+- Country flag SVGs from [**flag-icons**](https://github.com/lipis/flag-icons) (MIT) — see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 - **SparkClip** source code is licensed under the [**MIT License**](./LICENSE).
