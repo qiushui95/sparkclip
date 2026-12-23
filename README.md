@@ -6,7 +6,7 @@
 
 **The native clipboard manager Windows 11 should have shipped with.**
 
-Ultra-fast clipboard history, pinned snippets, offline image OCR, smart text transforms, and bilingual emoji picker — built in pure **Rust + Slint** over **native Win32 + DirectComposition** with **~4–6 MB idle RAM** and **0.00% idle CPU**.
+Ultra-fast clipboard history, pinned snippets, offline image OCR, smart text transforms, and multilingual emoji picker — built in pure **Rust + Slint** over **native Win32 + DirectComposition** with **~4–6 MB idle RAM** and **0.00% idle CPU**.
 
 [![Windows 11 x64](https://img.shields.io/badge/Windows%2011-x64%20Native-0078D4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/rostikowb/sparkclip/releases)
 [![Idle RAM](https://img.shields.io/badge/Idle%20RAM-4--6%20MB-79DBC2?style=flat-square)](docs/assets/ram-benchmark.svg)
@@ -25,7 +25,7 @@ Ultra-fast clipboard history, pinned snippets, offline image OCR, smart text tra
   &nbsp;&nbsp;
   <img src="docs/screenshots/history-light.png" alt="SparkClip Light Theme" width="265"/>
   &nbsp;&nbsp;
-  <img src="docs/screenshots/emoji-dark.png" alt="SparkClip Bilingual Emoji Picker" width="265"/>
+  <img src="docs/screenshots/emoji-dark.png" alt="SparkClip Multilingual Emoji Picker" width="265"/>
 </p>
 
 ## Why SparkClip?
@@ -50,13 +50,13 @@ SparkClip is a **single standalone ~11 MB Windows binary** powered by native Win
 
 ## Highlights Built for Speed
 
-- **Native `Win + V` Replacement (Plus `Alt + V` & `Alt + .`)** — Low-level hook intercepts `Win + V` cleanly without popping the Start Menu, hides instantaneously, restores focus with high-resolution waitable timers, and pastes via `SendInput` (`Enter`) or plain text (`Shift + Enter`) — with non-blocking async decoding for large PNG screenshots.
+- **Native `Win + V` Replacement (Plus `Alt + V`, `Ctrl + Shift + V`, `` Ctrl + ` `` & `Alt + .`)** — Low-level hook intercepts `Win + V` cleanly without popping the Start Menu, hides instantaneously, restores focus with high-resolution waitable timers, and pastes via `SendInput` (`Enter`) or plain text (`Shift + Enter`) — with non-blocking async decoding for large PNG screenshots.
 - **Works Over Administrator Windows *(Optional)*** — By default SparkClip runs completely without admin rights. Because Windows UIPI blocks non-elevated hooks over elevated apps (Task Manager, Admin PowerShell, Argus), Settings includes an optional **Work in Administrator windows** toggle that registers a battery-safe Scheduled Task (`HighestAvailable`) after a single UAC prompt.
 - **Hardware VBlank-Paced DirectComposition UI** — `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `FrameLatencyWaitableObject` synced to your display refresh rate, lazy D3D11 init (`0` GPU objects in tray), automatic `IDXGIDevice3::Trim()` on hide, and O(1) list virtualization (~19 mounted rows even at 1,000+ items).
 - **Offline Windows 11 OCR (`Extract text`)** — Press `Space` on any copied screenshot to extract Ukrainian/English text offline using Windows' native `Media.Ocr` engine with **zero bundled ML weights**, then edit or paste immediately. Save any clip as PNG via `Ctrl + S`.
 - **Smart Auto-Classification & Live Swatches** — Automatically separates plain text, code (`Rust`, `TypeScript`, `Python`, `PowerShell`, `CSS`, `SQL`, `JSON`, `HTML`), URLs (domain + muted path), colors (`#HEX`, `rgb()`, `hsl()` with circular color swatch), screenshots (async PNG thumbnails), and Explorer files (`CF_HDROP`).
 - **1-Click Text Transforms** — Trim/clean whitespace, `UPPERCASE`, `lowercase`, `JSON Pretty-Print`, or open URLs directly from the right-click context menu or Quick Preview.
-- **Bilingual Emoji & Symbols with Crisp SVG Flags** — Search emojis, currencies, typography, math, and kaomoji in English & Ukrainian (`вогонь` or `fire`, `грн` or `uah`). Country flags render as crisp vector SVGs instead of Windows letter pairs while pasting standard Unicode sequences.
+- **Multilingual Emoji & Symbols with Crisp SVG Flags** — Search emojis, currencies, typography, math, and kaomoji in English, Ukrainian & Simplified Chinese (`fire`, `вогонь`, or `笑哭`; `uah` or `грн`). Country flags render as crisp vector SVGs instead of Windows letter pairs while pasting standard Unicode sequences.
 - **Password & Privacy Guard** — Automatically ignores `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `Clipboard Viewer Ignore` (`KeePassXC`, `1Password`, `Bitwarden`, etc.), custom excluded `.exe` apps, plus one-click Pause Recording.
 - **Pin Without Shuffling `1–9`** — Pinned clips stay in chronological order inside **Clipboard** so your muscle-memory `1–9` quick-paste numbers never jump around, and get their own dedicated **Pinned** tab.
 - **Silent, Honest Auto-Updates** — Checks GitHub Releases once every 24h with **no intrusive popups**: just a subtle dot on `⚙`, an in-app **What's New** changelog, **Skip this version**, and **SHA-256 verification** before updating.
@@ -68,7 +68,7 @@ SparkClip is a **single standalone ~11 MB Windows binary** powered by native Win
 ### Option 1: Windows Installer *(Recommended)*
 Download either installer from [**GitHub Releases**](https://github.com/rostikowb/sparkclip/releases/latest):
 - **`SparkClip-vX.Y.Z-x64.msi`** — Native WiX Windows Installer (per-user, no admin required) with clean checkboxes for **Start with Windows**, **Disable built-in Windows Win+V**, and shortcuts *(also used by Rustyard)*.
-- **`SparkClip-Setup-vX.Y.Z.exe`** — Bilingual English & Ukrainian Inno Setup installer (auto-detects Windows locale), including an optional **Work in Administrator windows** checkbox.
+- **`SparkClip-Setup-vX.Y.Z.exe`** — Multilingual Inno Setup installer (English, Ukrainian & Simplified Chinese; auto-detects Windows locale), including an optional **Work in Administrator windows** checkbox.
 
 ### Option 2: Portable Single-EXE / ZIP
 Download `sparkclip.exe` from [**GitHub Releases**](https://github.com/rostikowb/sparkclip/releases/latest) and run it anywhere. Pass `--minimized` to launch straight into the system tray.
@@ -81,7 +81,7 @@ Download `sparkclip.exe` from [**GitHub Releases**](https://github.com/rostikowb
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Win + V` / `Alt + V` | Open or close **SparkClip** (customizable) |
+| `Win + V` / `Alt + V` / `Ctrl + Shift + V` / `` Ctrl + ` `` | Open or close **SparkClip** (customizable) |
 | `Alt + .` | Open directly to **Emoji** picker |
 | `↑` / `↓` / `1–9` / `Alt + 1–9` | Navigate or quick-paste clip `1–9` |
 | `Enter` / `Shift + Enter` | Paste item / Paste as plain text |
