@@ -1,4 +1,4 @@
-; SparkClip Windows 11 Installer (Inno Setup 6)
+﻿; SparkClip Windows 11 Installer (Inno Setup 6)
 ; Compiles cleanly on GitHub Actions windows-latest (`iscc /DAppVersion=0.1.0 installer/sparkclip.iss`).
 
 #ifndef AppVersion
@@ -44,22 +44,30 @@ UsePreviousLanguage=yes
 ; English MUST be first so it is the default installer language
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
+Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 
 [CustomMessages]
 english.AutoStart=Start SparkClip automatically with Windows (recommended)
 ukrainian.AutoStart=Запускати SparkClip разом із Windows (рекомендовано)
+chinesesimplified.AutoStart=随 Windows 启动自动运行 SparkClip（推荐）
 english.ElevatedMode=Work in Administrator windows (intercept Win+V over Task Manager / Admin apps — asks UAC once)
 ukrainian.ElevatedMode=Працювати у вікнах Адміністратора (Win+V поверх Argus / Task Manager — разовий запит UAC)
+chinesesimplified.ElevatedMode=在管理员窗口中生效（可在任务管理器/管理员应用中拦截 Win+V — 仅需一次 UAC 授权）
 english.DisableWinClip=Disable built-in Windows Win+V history (saves up to hundreds of MB of RAM)
 ukrainian.DisableWinClip=Вимкнути вбудовану історію Windows Win+V (економить до сотень МБ RAM)
+chinesesimplified.DisableWinClip=禁用 Windows 内置 Win+V 剪贴板历史（可节省高达数百 MB 内存）
 english.StartMenuIcon=Create a Start Menu shortcut
 ukrainian.StartMenuIcon=Створити ярлик у меню «Пуск»
+chinesesimplified.StartMenuIcon=创建「开始」菜单快捷方式
 english.DesktopIcon=Create a Desktop shortcut
 ukrainian.DesktopIcon=Створити ярлик на робочому столі
+chinesesimplified.DesktopIcon=创建桌面快捷方式
 english.LaunchAfter=Launch SparkClip now
 ukrainian.LaunchAfter=Запустити SparkClip зараз
+chinesesimplified.LaunchAfter=立即启动 SparkClip
 english.DeleteUserData=Do you also want to remove your saved clipboard history and settings?
 ukrainian.DeleteUserData=Видалити також збережену історію буфера та налаштування?
+chinesesimplified.DeleteUserData=是否同时删除已保存的剪贴板历史记录和设置？
 
 [Tasks]
 Name: "autostart"; Description: "{cm:AutoStart}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -124,6 +132,8 @@ begin
       ForceDirectories(CfgDir);
       if ActiveLanguage = 'ukrainian' then
         LangCode := 'uk'
+      else if ActiveLanguage = 'chinesesimplified' then
+        LangCode := 'zh'
       else
         LangCode := 'en';
       if WizardIsTaskSelected('autostart') then

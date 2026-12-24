@@ -231,6 +231,11 @@ export component SettingsView inherits VerticalLayout {
                             active: pref-lang == "en";
                             clicked => { root.set-lang("en"); }
                         }
+                        SegmentButton {
+                            label: "中文";
+                            active: pref-lang == "zh";
+                            clicked => { root.set-lang("zh"); }
+                        }
                     }
                 }
             }
@@ -428,8 +433,7 @@ export component SettingsView inherits VerticalLayout {
                 label: I18n.set-limit;
                 CycleChip {
                     y: (parent.height - self.height) / 2;
-                    text: pref-limit == 0 ? (I18n.uk ? "Без ліміту" : "Unlimited")
-                        : I18n.uk ? (pref-limit + " записів") : (pref-limit + " items");
+                    text: I18n.limit-items(pref-limit);
                     clicked => { root.cycle-limit(); }
                 }
             }
@@ -438,9 +442,7 @@ export component SettingsView inherits VerticalLayout {
                 label: I18n.set-retention;
                 CycleChip {
                     y: (parent.height - self.height) / 2;
-                    text: pref-days == 0 ? (I18n.uk ? "Ніколи" : "Never")
-                        : pref-days == 1 ? (I18n.uk ? "1 день" : "1 day")
-                        : I18n.uk ? (pref-days + " днів") : (pref-days + " days");
+                    text: I18n.retention-days(pref-days);
                     clicked => { root.cycle-days(); }
                 }
             }
@@ -736,20 +738,20 @@ export component ShortcutsView inherits VerticalLayout {
             spacing: 2px;
             alignment: start;
 
-            ShortcutRow { label: I18n.uk ? "Відкрити буфер / емодзі" : "Open clipboard / emoji"; key1: hotkey; key2: replace-win-emoji ? "Win+. / ;" : "Alt+."; }
-            ShortcutRow { label: I18n.uk ? "Змінити розділ" : "Switch section"; key1: "Tab"; key2: "Shift+Tab"; }
-            ShortcutRow { label: I18n.uk ? "Вибрати запис" : "Select item"; key1: "↑"; key2: "↓"; }
-            ShortcutRow { label: I18n.uk ? "Вставити" : "Paste"; key1: "Enter"; }
-            ShortcutRow { label: I18n.uk ? "Вставити як текст" : "Paste as plain text"; key1: "Shift+Enter"; }
-            ShortcutRow { label: I18n.uk ? "Швидка вставка" : "Quick paste"; key1: "1–9"; key2: "Alt+1–9"; }
-            ShortcutRow { label: I18n.uk ? "Швидкий перегляд" : "Quick preview"; key1: "Space"; }
-            ShortcutRow { label: I18n.uk ? "Закріпити / відкріпити" : "Pin / unpin"; key1: "Ctrl+P"; }
-            ShortcutRow { label: I18n.uk ? "Видалити запис" : "Delete item"; key1: "Del"; }
-            ShortcutRow { label: I18n.uk ? "Копіювати" : "Copy"; key1: "Ctrl+C"; }
-            ShortcutRow { label: I18n.uk ? "Фільтр за типом" : "Filter by type"; key1: "F4"; }
-            ShortcutRow { label: I18n.uk ? "Меню / дії із записом" : "Menu / item actions"; key1: "F10"; key2: "Shift+F10"; }
-            ShortcutRow { label: I18n.uk ? "Налаштування" : "Settings"; key1: "Ctrl+,"; }
-            ShortcutRow { label: I18n.uk ? "Очистити запит або вийти" : "Clear search or exit"; key1: "Esc"; }
+            ShortcutRow { label: I18n.shortcut-open; key1: hotkey; key2: replace-win-emoji ? "Win+. / ;" : "Alt+."; }
+            ShortcutRow { label: I18n.shortcut-switch-section; key1: "Tab"; key2: "Shift+Tab"; }
+            ShortcutRow { label: I18n.shortcut-select; key1: "↑"; key2: "↓"; }
+            ShortcutRow { label: I18n.shortcut-paste; key1: "Enter"; }
+            ShortcutRow { label: I18n.shortcut-paste-plain; key1: "Shift+Enter"; }
+            ShortcutRow { label: I18n.shortcut-quick-paste; key1: "1–9"; key2: "Alt+1–9"; }
+            ShortcutRow { label: I18n.shortcut-preview; key1: "Space"; }
+            ShortcutRow { label: I18n.shortcut-pin; key1: "Ctrl+P"; }
+            ShortcutRow { label: I18n.shortcut-delete; key1: "Del"; }
+            ShortcutRow { label: I18n.shortcut-copy; key1: "Ctrl+C"; }
+            ShortcutRow { label: I18n.shortcut-filter; key1: "F4"; }
+            ShortcutRow { label: I18n.shortcut-menu; key1: "F10"; key2: "Shift+F10"; }
+            ShortcutRow { label: I18n.shortcut-settings; key1: "Ctrl+,"; }
+            ShortcutRow { label: I18n.shortcut-clear-or-exit; key1: "Esc"; }
         }
     }
 }

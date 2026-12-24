@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,11 +8,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// (e.g. recent emoji, theme, update timestamps) never overwrite `config.toml` with defaults.
 static CONFIG_SAFE_MODE: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Uk,
     En,
+    Zh,
+}
+
+impl<'de> Deserialize<'de> for Language {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_str_lossy(&raw))
+    }
 }
 
 impl Language {
@@ -20,15 +31,71 @@ impl Language {
         match self {
             Self::Uk => "uk",
             Self::En => "en",
+            Self::Zh => "zh",
         }
     }
 
     pub fn from_str_lossy(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
-            "en" => Self::En,
-            _ => Self::Uk,
+        match s.trim().to_ascii_lowercase().as_str() {
+            "uk" => Self::Uk,
+            "zh" | "zh-cn" | "zh-hans" => Self::Zh,
+            _ => Self::En,
         }
     }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::En => 0,
+            Self::Uk => 1,
+            Self::Zh => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Uk,
+            2 => Self::Zh,
+            _ => Self::En,
+        }
+    }
+
+    pub fn from_locale_tag(tag: &str) -> Self {
+        let lower = tag.trim().to_ascii_lowercase();
+        if lower.starts_with("zh") {
+            Self::Zh
+        } else if lower.starts_with("uk") {
+            Self::Uk
+        } else {
+            Self::En
+        }
+    }
+}
+
+pub fn detect_system_language() -> Language {
+    use windows::Win32::Globalization::{
+        GetUserDefaultLocaleName, GetUserDefaultUILanguage, LCIDToLocaleName,
+    };
+
+    let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
+    let len = unsafe {
+        let ui_lang = GetUserDefaultUILanguage();
+        let n = LCIDToLocaleName(u32::from(ui_lang), Some(&mut buf), 0);
+        if n > 0 {
+            n as usize
+        } else {
+            GetUserDefaultLocaleName(&mut buf) as usize
+        }
+    };
+    if len == 0 {
+        return Language::En;
+    }
+    let slice_len = len.min(buf.len());
+    let end = buf[..slice_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(slice_len);
+    let tag = String::from_utf16_lossy(&buf[..end]);
+    Language::from_locale_tag(&tag)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +359,17 @@ impl Config {
         path: &std::path::Path,
         existing_db_path: Option<&std::path::Path>,
     ) -> ConfigLoadResult {
+        Self::load_checked_from_with_detector(path, existing_db_path, detect_system_language)
+    }
+
+    fn load_checked_from_with_detector<F>(
+        path: &std::path::Path,
+        existing_db_path: Option<&std::path::Path>,
+        detect_lang: F,
+    ) -> ConfigLoadResult
+    where
+        F: FnOnce() -> Language,
+    {
         let db_exists = existing_db_path.is_some_and(|db| db.exists());
         match fs::read_to_string(path) {
             Ok(raw) => {
@@ -362,7 +440,10 @@ impl Config {
                         corrupted: true,
                     };
                 }
-                let cfg = Self::default();
+                let cfg = Self {
+                    lang: detect_lang(),
+                    ..Self::default()
+                };
                 let _ = cfg.save_to(path);
                 ConfigLoadResult {
                     config: cfg,
@@ -638,5 +719,53 @@ mod tests {
         assert_eq!(loaded.config.history_limit, 250);
         assert_eq!(loaded.config.retention_days, 90);
         assert!(loaded.config.excluded_apps.iter().any(|e| e == "notepad.exe"));
+    }
+
+    #[test]
+    fn language_roundtrip_locale_mapping_and_fresh_install_detection() {
+        assert_eq!(Language::Uk.as_str(), "uk");
+        assert_eq!(Language::En.as_str(), "en");
+        assert_eq!(Language::Zh.as_str(), "zh");
+
+        assert_eq!(Language::from_str_lossy("uk"), Language::Uk);
+        assert_eq!(Language::from_str_lossy("en"), Language::En);
+        assert_eq!(Language::from_str_lossy("zh"), Language::Zh);
+        assert_eq!(Language::from_str_lossy("zh-CN"), Language::Zh);
+        assert_eq!(Language::from_str_lossy("zh-Hans"), Language::Zh);
+        assert_eq!(Language::from_str_lossy("fr"), Language::En);
+
+        for lang in [Language::Uk, Language::En, Language::Zh] {
+            assert_eq!(Language::from_u8(lang.to_u8()), lang);
+        }
+        assert_eq!(Language::from_u8(99), Language::En);
+
+        assert_eq!(Language::from_locale_tag("zh-CN"), Language::Zh);
+        assert_eq!(Language::from_locale_tag("zh-TW"), Language::Zh);
+        assert_eq!(Language::from_locale_tag("uk-UA"), Language::Uk);
+        assert_eq!(Language::from_locale_tag("en-US"), Language::En);
+        assert_eq!(Language::from_locale_tag("ja-JP"), Language::En);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let missing_db = dir.path().join("history.db");
+
+        // Fresh install (NotFound + !db_exists): auto-detect and persist
+        let fresh = Config::load_checked_from_with_detector(&cfg_path, Some(&missing_db), || {
+            Language::Zh
+        });
+        assert!(!fresh.corrupted);
+        assert_eq!(fresh.config.lang, Language::Zh);
+        let persisted = fs::read_to_string(&cfg_path).unwrap();
+        assert!(persisted.contains("lang = \"zh\""));
+
+        // Existing valid config is never overwritten by system locale
+        let existing =
+            Config::load_checked_from_with_detector(&cfg_path, Some(&missing_db), || Language::Uk);
+        assert!(!existing.corrupted);
+        assert_eq!(existing.config.lang, Language::Zh);
+
+        // Smoke test real Win32 call
+        let detected = detect_system_language();
+        assert!(matches!(detected, Language::Uk | Language::En | Language::Zh));
     }
 }

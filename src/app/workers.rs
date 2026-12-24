@@ -1,5 +1,5 @@
 use crate::app::runtime_policy::{RetentionPolicy, RuntimePolicy};
-use crate::config::{Config, Language};
+use crate::config::Config;
 use crate::storage::db::Database;
 use crate::storage::image_lifecycle::ImageLifecycle;
 use crate::storage::images::{
@@ -25,6 +25,7 @@ pub struct PasteFeedback {
     pub is_error: bool,
     pub uk: String,
     pub en: String,
+    pub zh: String,
 }
 
 pub type OcrMailbox = Arc<Mutex<VecDeque<(u64, Result<String, String>, String)>>>;
@@ -259,7 +260,7 @@ pub fn start_workers(
         config.hotkey.clone(),
         config.emoji_hotkey.clone(),
         config.replace_win_emoji,
-        config.lang == Language::Uk,
+        config.lang,
         move |ev| match ev {
             ServiceEvent::ClipboardChanged(ev_epoch, ev_gen, ev_pgen) => {
                 let privacy = policy_for_clip.privacy_snapshot();

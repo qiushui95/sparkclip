@@ -48,24 +48,27 @@ pub fn run_app(
     let db = match Database::open(&db_path, &images_dir) {
         Ok(d) => Arc::new(Mutex::new(d)),
         Err(err) => {
-            let is_uk = config.lang == Language::Uk;
-            let title = if is_uk {
-                "SparkClip — Помилка бази даних"
-            } else {
-                "SparkClip — Database Error"
+            let title = match config.lang {
+                Language::Uk => "SparkClip — Помилка бази даних",
+                Language::En => "SparkClip — Database Error",
+                Language::Zh => "SparkClip — 数据库错误",
             };
-            let msg = if is_uk {
-                format!(
+            let msg = match config.lang {
+                Language::Uk => format!(
                     "Не вдалося відкрити базу даних SparkClip:\n{}\n\nПричина: {}\n\nПеревірте права доступу, вільне місце на диску або чи файл не заблоковано іншим процесом.",
                     db_path.display(),
                     err
-                )
-            } else {
-                format!(
+                ),
+                Language::En => format!(
                     "Failed to open the SparkClip database:\n{}\n\nReason: {}\n\nCheck folder permissions, available disk space, or whether another process is locking the file.",
                     db_path.display(),
                     err
-                )
+                ),
+                Language::Zh => format!(
+                    "无法打开 SparkClip 数据库：\n{}\n\n原因：{}\n\n请检查文件夹权限、可用磁盘空间，或确认文件未被其他进程占用。",
+                    db_path.display(),
+                    err
+                ),
             };
             show_fatal_error_dialog(title, &msg);
             std::process::exit(1);

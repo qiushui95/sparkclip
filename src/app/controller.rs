@@ -342,12 +342,12 @@ impl Controller {
         }
     }
 
-    pub fn is_uk(&self) -> bool {
-        self.config.lang == Language::Uk
-    }
-
-    pub fn t<'a>(&self, uk: &'a str, en: &'a str) -> &'a str {
-        if self.is_uk() { uk } else { en }
+    pub fn t<'a>(&self, uk: &'a str, en: &'a str, zh: &'a str) -> &'a str {
+        match self.config.lang {
+            Language::Uk => uk,
+            Language::En => en,
+            Language::Zh => zh,
+        }
     }
 
     pub fn is_picker(&self) -> bool {
@@ -398,7 +398,7 @@ impl Controller {
             Color::from_rgb_u8(0xff, 0xff, 0xff)
         });
 
-        app.global::<I18n>().set_uk(self.is_uk());
+        app.global::<I18n>().set_lang(self.config.lang.as_str().into());
         app.set_material(self.config.material.as_str().into());
 
         if self.hwnd != 0 {
@@ -439,6 +439,7 @@ impl Controller {
                 .t(
                     "Не вдалося зберегти налаштування",
                     "Failed to save settings",
+                    "保存设置失败",
                 )
                 .to_string();
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
@@ -463,8 +464,7 @@ impl Controller {
         ctrl_rc: &Rc<RefCell<Controller>>,
         mutate: impl FnOnce(&mut Config),
         apply_os: impl FnOnce() -> bool,
-        os_err_uk: &str,
-        os_err_en: &str,
+        os_err: (&str, &str, &str),
     ) -> bool {
         let mut prev = self.config.clone();
         let mut next = prev.clone();
@@ -489,11 +489,12 @@ impl Controller {
             Err(os_failed) => {
                 self.sync_settings_props_light(app);
                 let msg = if os_failed {
-                    self.t(os_err_uk, os_err_en).to_string()
+                    self.t(os_err.0, os_err.1, os_err.2).to_string()
                 } else {
                     self.t(
                         "Не вдалося зберегти налаштування",
                         "Failed to save settings",
+                        "保存设置失败",
                     )
                     .to_string()
                 };
@@ -607,6 +608,7 @@ impl Controller {
                     .t(
                         "Не вдалося зберегти налаштування",
                         "Failed to save settings",
+                        "保存设置失败",
                     )
                     .to_string();
                 self.show_notice(app, msg, true, false, app.as_weak(), rc);
@@ -655,6 +657,7 @@ impl Controller {
             .t(
                 "Перевірте налаштування та натисніть «Підтвердити» у банері",
                 "Review settings and click Confirm in the banner",
+                "请检查设置并点击顶部横幅中的“确认”",
             )
             .to_string();
         self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
@@ -681,9 +684,11 @@ impl Controller {
         app.set_paused(next);
         if self.is_picker() || !self.paused || prev == next {
             let msg = if self.paused {
-                self.t("Запис на паузі", "Recording paused").to_string()
+                self.t("Запис на паузі", "Recording paused", "已暂停记录")
+                    .to_string()
             } else {
-                self.t("Запис відновлено", "Recording resumed").to_string()
+                self.t("Запис відновлено", "Recording resumed", "已恢复记录")
+                    .to_string()
             };
             self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
         }
@@ -712,6 +717,7 @@ impl Controller {
                 .t(
                     "Не вдалося зберегти налаштування",
                     "Failed to save settings",
+                    "保存设置失败",
                 )
                 .to_string();
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
@@ -754,6 +760,7 @@ impl Controller {
             .t(
                 "Налаштування підтверджено · запис відновлено",
                 "Settings confirmed · recording resumed",
+                "设置已确认 · 已恢复记录",
             )
             .to_string();
         self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
@@ -783,10 +790,10 @@ impl Controller {
         app.set_list_scroll_y(0.0);
         self.render_current_section(app);
         self.sync_settings_props(app);
-        let msg = if self.is_uk() {
-            format!("Видалено записів: {removed}")
-        } else {
-            format!("Items removed: {removed}")
+        let msg = match self.config.lang {
+            Language::Uk => format!("Видалено записів: {removed}"),
+            Language::En => format!("Items removed: {removed}"),
+            Language::Zh => format!("已移除 {removed} 条记录"),
         };
         self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
         app.invoke_focus_search();
@@ -1046,6 +1053,7 @@ impl Controller {
                     match lang {
                         Language::Uk => "Недавні".into(),
                         Language::En => "Recent".into(),
+                        Language::Zh => "最近使用".into(),
                     },
                     recent_items,
                 ));
@@ -1062,7 +1070,7 @@ impl Controller {
                 let hits: Vec<&'static GlyphItem> = grp
                     .items
                     .iter()
-                    .filter(|it| it.matches(q, grp.uk, grp.en))
+                    .filter(|it| it.matches(q, grp.uk, grp.en, grp.zh))
                     .collect();
                 if !hits.is_empty() {
                     built_groups.push((grp.icon, grp.title(lang).to_string(), hits));
@@ -1372,6 +1380,7 @@ impl Controller {
                         is_error: false,
                         uk: "Скопійовано в буфер (натисніть Ctrl+V)".to_string(),
                         en: "Copied to clipboard (press Ctrl+V to paste)".to_string(),
+                        zh: "已复制到剪贴板（请按 Ctrl+V 粘贴）".to_string(),
                     },
                     weak,
                 );
@@ -1391,6 +1400,7 @@ impl Controller {
                 .t(
                     "У зображення немає текстової версії",
                     "This image has no text version",
+                    "此图片没有文本版本",
                 )
                 .to_string();
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
@@ -1401,7 +1411,7 @@ impl Controller {
         if !plain && rec.kind == ClipKind::Image {
             let Some(path) = rec.image_path.clone().filter(|p| Path::new(p).is_file()) else {
                 let msg = self
-                    .t("Файл зображення не знайдено", "Image file not found")
+                    .t("Файл зображення не знайдено", "Image file not found", "未找到图片文件")
                     .to_string();
                 self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
                 return;
@@ -1422,6 +1432,7 @@ impl Controller {
                             is_error: true,
                             uk: "Не вдалося декодувати PNG".to_string(),
                             en: "Failed to decode PNG image".to_string(),
+                            zh: "解码 PNG 图片失败".to_string(),
                         },
                         weak_err,
                     );
@@ -1445,6 +1456,7 @@ impl Controller {
                                     is_error: false,
                                     uk: "Скопійовано в буфер (натисніть Ctrl+V)".to_string(),
                                     en: "Copied to clipboard (press Ctrl+V to paste)".to_string(),
+                                    zh: "已复制到剪贴板（请按 Ctrl+V 粘贴）".to_string(),
                                 },
                                 weak_err,
                             );
@@ -1460,6 +1472,7 @@ impl Controller {
                                 is_error: true,
                                 uk: "Не вдалося скопіювати зображення в буфер".to_string(),
                                 en: "Failed to copy image to clipboard".to_string(),
+                                zh: "复制图片到剪贴板失败".to_string(),
                             },
                             weak_err,
                         );
@@ -1477,7 +1490,11 @@ impl Controller {
             }
             ClipboardWriteOutcome::Failed => {
                 let msg = self
-                    .t("Не вдалося скопіювати в буфер", "Failed to copy to clipboard")
+                    .t(
+                        "Не вдалося скопіювати в буфер",
+                        "Failed to copy to clipboard",
+                        "复制到剪贴板失败",
+                    )
                     .to_string();
                 self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             }
@@ -1502,7 +1519,11 @@ impl Controller {
             }
             ClipboardWriteOutcome::Failed => {
                 let msg = self
-                    .t("Не вдалося скопіювати в буфер", "Failed to copy to clipboard")
+                    .t(
+                        "Не вдалося скопіювати в буфер",
+                        "Failed to copy to clipboard",
+                        "复制到剪贴板失败",
+                    )
                     .to_string();
                 self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             }
@@ -1521,11 +1542,11 @@ impl Controller {
         let meta = format_clip_meta(&rec, now, lang);
 
         let title = match rec.kind {
-            ClipKind::Image => self.t("Знімок екрана", "Screenshot").to_string(),
-            ClipKind::Text => self.t("Текст", "Text").to_string(),
-            ClipKind::Code => self.t("Фрагмент коду", "Code snippet").to_string(),
-            ClipKind::Url => self.t("Посилання", "Link").to_string(),
-            ClipKind::Color => self.t("Колір", "Color").to_string(),
+            ClipKind::Image => self.t("Знімок екрана", "Screenshot", "截图").to_string(),
+            ClipKind::Text => self.t("Текст", "Text", "文本").to_string(),
+            ClipKind::Code => self.t("Фрагмент коду", "Code snippet", "代码片段").to_string(),
+            ClipKind::Url => self.t("Посилання", "Link", "链接").to_string(),
+            ClipKind::Color => self.t("Колір", "Color", "颜色").to_string(),
             ClipKind::File => format_file_title(&rec, lang),
         };
 
@@ -1622,6 +1643,7 @@ mod tests {
             is_error: true,
             uk: "Помилка 1".into(),
             en: "Error 1".into(),
+            zh: "错误 1".into(),
         };
         let stale_clip = PasteFeedback {
             paste_seq: 2,
@@ -1629,6 +1651,7 @@ mod tests {
             is_error: true,
             uk: "Помилка буфера".into(),
             en: "Stale clip error".into(),
+            zh: "过期剪贴板错误".into(),
         };
         let current = PasteFeedback {
             paste_seq: 2,
@@ -1636,6 +1659,7 @@ mod tests {
             is_error: false,
             uk: "Інфо 2".into(),
             en: "Info 2".into(),
+            zh: "提示 2".into(),
         };
         assert!(latest_current_paste_feedback(vec![stale_gen.clone()], 2, 50).is_none());
         assert!(latest_current_paste_feedback(vec![stale_clip.clone()], 2, 51).is_none());
