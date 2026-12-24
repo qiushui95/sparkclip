@@ -1,3 +1,4 @@
+use crate::i18n::{self, Language};
 use crate::win32::system::to_wide;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -153,8 +154,7 @@ pub fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
         .body
         .as_deref()
         .map(clean_changelog)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Bug fixes and performance improvements.".to_string());
+        .unwrap_or_default();
 
     Ok(Some(ReleaseInfo {
         version,
@@ -171,25 +171,30 @@ pub fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
     }))
 }
 
-pub fn download_and_launch_update(info: &ReleaseInfo) -> Result<(), String> {
+pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<(), String> {
+    let text = lang.text();
+    let download = |url: &str, limit| {
+        winhttp_get_bytes(url, limit, false)
+            .map_err(|e| i18n::format(text.update_download_failed, &[("error", &e)]))
+    };
+    let save_error = |e: std::io::Error| i18n::format(text.update_save_failed, &[("error", &e)]);
+    let launch_error = |e: std::io::Error| i18n::format(text.update_launch_failed, &[("error", &e)]);
     let use_msi = crate::win32::system::is_installed_via_msi() && info.msi_url.is_some();
     let use_installer = !use_msi && is_installed_via_setup() && info.installer_url.is_some();
 
     let (asset_url, asset_name) = if use_msi {
         (
-            info.msi_url.as_deref().ok_or("Missing MSI asset")?,
-            info.msi_name.as_deref().ok_or("Missing MSI name")?,
+            info.msi_url.as_deref().ok_or(text.update_missing_package)?,
+            info.msi_name.as_deref().ok_or(text.update_missing_package)?,
         )
     } else if use_installer {
         (
-            info.installer_url.as_deref().ok_or("Missing installer asset")?,
-            info.installer_name.as_deref().ok_or("Missing installer name")?,
+            info.installer_url.as_deref().ok_or(text.update_missing_package)?,
+            info.installer_name.as_deref().ok_or(text.update_missing_package)?,
         )
     } else {
         (
-            info.portable_url
-                .as_deref()
-                .ok_or("Missing portable sparkclip.exe asset in release")?,
+            info.portable_url.as_deref().ok_or(text.update_missing_package)?,
             info.portable_name.as_deref().unwrap_or("sparkclip.exe"),
         )
     };
@@ -197,24 +202,24 @@ pub fn download_and_launch_update(info: &ReleaseInfo) -> Result<(), String> {
     let sums_url = info
         .checksums_url
         .as_deref()
-        .ok_or("Missing SHA256SUMS.txt in release — aborting unverified update")?;
+        .ok_or(text.update_missing_manifest)?;
 
-    let sums_bytes = winhttp_get_bytes(sums_url, MAX_API_BYTES, false)?;
+    let sums_bytes = download(sums_url, MAX_API_BYTES)?;
     let sums_str = String::from_utf8_lossy(&sums_bytes);
     let expected_sha = parse_sha256sums(&sums_str, asset_name)
-        .ok_or_else(|| format!("Checksum entry missing for {asset_name}"))?;
+        .ok_or_else(|| i18n::format(text.update_missing_checksum, &[("file", &asset_name)]))?;
 
-    let binary_bytes = winhttp_get_bytes(asset_url, MAX_ASSET_BYTES, false)?;
+    let binary_bytes = download(asset_url, MAX_ASSET_BYTES)?;
     let actual_sha = format!("{:x}", Sha256::digest(&binary_bytes));
     if actual_sha != expected_sha {
-        return Err("SHA-256 verification failed — update aborted".into());
+        return Err(text.update_hash_mismatch.into());
     }
 
     let tmp_dir = std::env::temp_dir();
     let downloaded_path = tmp_dir.join(format!("sparkclip-update-{}-{asset_name}", info.tag));
     {
-        let mut f = fs::File::create(&downloaded_path).map_err(|e| format!("create temp: {e}"))?;
-        f.write_all(&binary_bytes).map_err(|e| format!("write temp: {e}"))?;
+        let mut f = fs::File::create(&downloaded_path).map_err(save_error)?;
+        f.write_all(&binary_bytes).map_err(save_error)?;
     }
 
     if use_msi {
@@ -226,16 +231,16 @@ pub fn download_and_launch_update(info: &ReleaseInfo) -> Result<(), String> {
                 "/norestart",
             ])
             .spawn()
-            .map_err(|e| format!("launch msiexec: {e}"))?;
+            .map_err(launch_error)?;
     } else if use_installer {
         Command::new(&downloaded_path)
             .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
             .spawn()
-            .map_err(|e| format!("launch installer: {e}"))?;
+            .map_err(launch_error)?;
     } else {
-        let current_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let current_exe = std::env::current_exe().map_err(launch_error)?;
         let helper_exe = tmp_dir.join("sparkclip-updater.exe");
-        fs::copy(&current_exe, &helper_exe).map_err(|e| format!("copy helper: {e}"))?;
+        fs::copy(&current_exe, &helper_exe).map_err(save_error)?;
         let pid = std::process::id().to_string();
         Command::new(&helper_exe)
             .args([
@@ -245,7 +250,7 @@ pub fn download_and_launch_update(info: &ReleaseInfo) -> Result<(), String> {
                 &pid,
             ])
             .spawn()
-            .map_err(|e| format!("spawn updater helper: {e}"))?;
+            .map_err(launch_error)?;
     }
 
     Ok(())

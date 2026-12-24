@@ -1,7 +1,7 @@
-use crate::config::Language;
+use crate::i18n::Language;
 use crate::win32::system::to_wide;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -176,7 +176,7 @@ static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_MAIN_KEY: AtomicU32 = AtomicU32::new(0);
 static HOOK_EMOJI_KEY: AtomicU32 = AtomicU32::new(0);
 static HOOK_WIN_EMOJI: AtomicBool = AtomicBool::new(false);
-static TRAY_LANG: AtomicU8 = AtomicU8::new(0);
+static TRAY_LANG: AtomicUsize = AtomicUsize::new(0);
 static TRAY_PAUSED: AtomicBool = AtomicBool::new(false);
 static EVENT_TX: OnceLock<mpsc::Sender<ServiceEvent>> = OnceLock::new();
 static CURRENT_KEYS: std::sync::Mutex<(String, String, bool)> =
@@ -345,7 +345,7 @@ impl ServiceHandle {
     /// Updates ONLY the tray language and triggers a tooltip/menu refresh.
     /// Intentionally never mutates `TRAY_PAUSED` (R3-06).
     pub fn update_tray_language(&self, lang: Language) {
-        TRAY_LANG.store(lang.to_u8(), Ordering::SeqCst);
+        TRAY_LANG.store(lang.index(), Ordering::SeqCst);
         self.refresh_tray();
     }
 
@@ -390,7 +390,7 @@ pub fn start_background_service(
     lang: Language,
     on_event: impl Fn(ServiceEvent) + Send + 'static,
 ) -> ServiceHandle {
-    TRAY_LANG.store(lang.to_u8(), Ordering::SeqCst);
+    TRAY_LANG.store(lang.index(), Ordering::SeqCst);
     if let Ok(mut g) = CURRENT_KEYS.lock() {
         *g = (main_hotkey, emoji_hotkey, replace_win_emoji);
     }
@@ -643,6 +643,22 @@ unsafe fn suppress_win_start_menu() {
     let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
+fn tray_language() -> Language {
+    Language::from_index(TRAY_LANG.load(Ordering::Relaxed))
+}
+
+fn write_tray_text(buf: &mut [u16], text: &str) {
+    let mut used = 0;
+    for ch in text.chars() {
+        // Reserve the terminator and never truncate inside a surrogate pair.
+        if ch == '\0' || used + ch.len_utf16() >= buf.len() {
+            break;
+        }
+        used += ch.encode_utf16(&mut buf[used..]).len();
+    }
+    buf[used] = 0;
+}
+
 unsafe fn make_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     // MAKEINTRESOURCEW(1): winresource embeds the app icon at ordinal 1 (must NOT use dangling::<u16>() which is 2!)
@@ -664,18 +680,13 @@ unsafe fn make_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     };
 
     let paused = TRAY_PAUSED.load(Ordering::Relaxed);
-    let lang = Language::from_u8(TRAY_LANG.load(Ordering::Relaxed));
-    let tip = match (lang, paused) {
-        (Language::Uk, true) => "SparkClip — запис на паузі",
-        (Language::Uk, false) => "SparkClip — менеджер буфера обміну",
-        (Language::En, true) => "SparkClip — recording paused",
-        (Language::En, false) => "SparkClip — clipboard manager",
-        (Language::Zh, true) => "SparkClip — 已暂停记录",
-        (Language::Zh, false) => "SparkClip — 剪贴板管理器",
+    let text = tray_language().text();
+    let tip = if paused {
+        text.tray_tip_paused
+    } else {
+        text.tray_tip
     };
-    let wide = to_wide(tip);
-    let len = wide.len().min(nid.szTip.len());
-    nid.szTip[..len].copy_from_slice(&wide[..len]);
+    write_tray_text(&mut nid.szTip, tip);
     nid
 }
 
@@ -694,19 +705,8 @@ unsafe fn show_tray_balloon(hwnd: HWND, title: &str, message: &str, is_error: bo
     nid.uFlags |= NIF_INFO;
     nid.dwInfoFlags = if is_error { NIIF_ERROR } else { NIIF_INFO };
 
-    let wide_title = to_wide(title);
-    let tlen = wide_title.len().min(nid.szInfoTitle.len());
-    nid.szInfoTitle[..tlen].copy_from_slice(&wide_title[..tlen]);
-    if tlen == nid.szInfoTitle.len() && !nid.szInfoTitle.is_empty() {
-        nid.szInfoTitle[tlen - 1] = 0;
-    }
-
-    let wide_msg = to_wide(message);
-    let mlen = wide_msg.len().min(nid.szInfo.len());
-    nid.szInfo[..mlen].copy_from_slice(&wide_msg[..mlen]);
-    if mlen == nid.szInfo.len() && !nid.szInfo.is_empty() {
-        nid.szInfo[mlen - 1] = 0;
-    }
+    write_tray_text(&mut nid.szInfoTitle, title);
+    write_tray_text(&mut nid.szInfo, message);
 
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
@@ -723,37 +723,18 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
-    let lang = Language::from_u8(TRAY_LANG.load(Ordering::Relaxed));
+    let text = tray_language().text();
     let paused = TRAY_PAUSED.load(Ordering::Relaxed);
 
-    let open_lbl = to_wide(match lang {
-        Language::Uk => "Відкрити SparkClip",
-        Language::En => "Open SparkClip",
-        Language::Zh => "打开 SparkClip",
+    let open_lbl = to_wide(text.tray_open);
+    let pause_lbl = to_wide(if paused {
+        text.tray_resume
+    } else {
+        text.tray_pause
     });
-    let pause_lbl = to_wide(match (lang, paused) {
-        (Language::Uk, true) => "Відновити запис",
-        (Language::Uk, false) => "Призупинити запис",
-        (Language::En, true) => "Resume recording",
-        (Language::En, false) => "Pause recording",
-        (Language::Zh, true) => "恢复记录",
-        (Language::Zh, false) => "暂停记录",
-    });
-    let clear_lbl = to_wide(match lang {
-        Language::Uk => "Очистити незакріплене",
-        Language::En => "Clear unpinned",
-        Language::Zh => "清空未固定项",
-    });
-    let settings_lbl = to_wide(match lang {
-        Language::Uk => "Налаштування",
-        Language::En => "Settings",
-        Language::Zh => "设置",
-    });
-    let quit_lbl = to_wide(match lang {
-        Language::Uk => "Вийти",
-        Language::En => "Quit",
-        Language::Zh => "退出",
-    });
+    let clear_lbl = to_wide(text.tray_clear_unpinned);
+    let settings_lbl = to_wide(text.tray_settings);
+    let quit_lbl = to_wide(text.tray_quit);
 
     let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, PCWSTR(open_lbl.as_ptr()));
     let pause_cmd = if paused { MENU_RESUME } else { MENU_PAUSE };
@@ -935,6 +916,17 @@ mod tests {
     }
 
     #[test]
+    fn tray_text_reserves_a_nul_and_preserves_whole_utf16_characters() {
+        let mut buf = [1; 4];
+        write_tray_text(&mut buf, "abcd");
+        assert_eq!(String::from_utf16(&buf).unwrap(), "abc\0");
+        write_tray_text(&mut buf, "a\u{20000}b");
+        assert_eq!(String::from_utf16(&buf).unwrap(), "a\u{20000}\0");
+        write_tray_text(&mut buf, "ab\u{20000}");
+        assert_eq!(String::from_utf16(&buf[..3]).unwrap(), "ab\0");
+    }
+
+    #[test]
     fn explicit_pause_is_idempotent_and_privacy_gen_advances() {
         set_recording_paused(false);
         let e0 = current_capture_epoch();
@@ -951,12 +943,13 @@ mod tests {
 
         // Updating tray language must NEVER clobber TRAY_PAUSED (R3-06)
         let dummy_handle = ServiceHandle { hwnd: 0 };
-        dummy_handle.update_tray_language(Language::En);
-        assert!(is_recording_paused());
-        dummy_handle.update_tray_language(Language::Uk);
-        assert!(is_recording_paused());
-        dummy_handle.update_tray_language(Language::Zh);
-        assert!(is_recording_paused());
+        let original = tray_language();
+        for lang in Language::all() {
+            dummy_handle.update_tray_language(lang);
+            assert_eq!(tray_language(), lang);
+            assert!(is_recording_paused());
+        }
+        dummy_handle.update_tray_language(original);
 
         // Privacy generation monotonically advances
         let p0 = current_privacy_gen();

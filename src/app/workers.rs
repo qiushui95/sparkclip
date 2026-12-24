@@ -1,5 +1,6 @@
 use crate::app::runtime_policy::{RetentionPolicy, RuntimePolicy};
 use crate::config::Config;
+use crate::i18n::Language;
 use crate::storage::db::Database;
 use crate::storage::image_lifecycle::ImageLifecycle;
 use crate::storage::images::{
@@ -18,14 +19,32 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteMessage {
+    Copied,
+    DecodeFailed,
+    CopyFailed,
+}
+
+impl PasteMessage {
+    pub fn text(self, lang: Language) -> &'static str {
+        match self {
+            Self::Copied => lang.text().paste_copied,
+            Self::DecodeFailed => lang.text().paste_decode_failed,
+            Self::CopyFailed => lang.text().paste_image_copy_failed,
+        }
+    }
+
+    pub fn is_error(self) -> bool {
+        !matches!(self, Self::Copied)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PasteFeedback {
     pub paste_seq: u64,
     pub expected_clip_seq: u32,
-    pub is_error: bool,
-    pub uk: String,
-    pub en: String,
-    pub zh: String,
+    pub message: PasteMessage,
 }
 
 pub type OcrMailbox = Arc<Mutex<VecDeque<(u64, Result<String, String>, String)>>>;

@@ -1,4 +1,4 @@
-use crate::config::Language;
+use crate::i18n::{self, Language};
 use crate::storage::classifier::{split_url, ClipKind};
 use crate::storage::db::{ClipRecord, ClipSummary};
 
@@ -10,84 +10,29 @@ pub fn summary_row_height(rec: &ClipSummary) -> f32 {
     }
 }
 
-pub fn quantity(n: usize, one: &str, few: &str, many: &str, en: &str, lang: Language) -> String {
-    match lang {
-        Language::En => format!("{n} {en}{}", if n == 1 { "" } else { "s" }),
-        Language::Zh => {
-            let unit = match en {
-                "file" => "个文件",
-                "line" => "行",
-                "character" => "个字符",
-                "item" => "条",
-                _ => en,
-            };
-            format!("{n} {unit}")
-        }
-        Language::Uk => {
-            let m100 = n % 100;
-            let m10 = n % 10;
-            let form = if (11..=14).contains(&m100) {
-                many
-            } else if m10 == 1 {
-                one
-            } else if (2..=4).contains(&m10) {
-                few
-            } else {
-                many
-            };
-            format!("{n} {form}")
-        }
-    }
-}
-
 pub fn time_ago(updated_at: i64, now: i64, lang: Language) -> String {
-    let diff = (now - updated_at).max(0);
-    if diff < 60 {
-        return match lang {
-            Language::Uk => "щойно".into(),
-            Language::En => "just now".into(),
-            Language::Zh => "刚刚".into(),
-        };
+    let mins = now.saturating_sub(updated_at) / 60;
+    if mins < 1 {
+        return lang.text().just_now.into();
     }
-    let mins = diff / 60;
+    let counts = lang.counts();
     if mins < 60 {
-        return match lang {
-            Language::Uk => format!("{mins} хв тому"),
-            Language::En => format!("{mins}m ago"),
-            Language::Zh => format!("{mins} 分钟前"),
-        };
+        return counts.minutes_ago.format(mins as usize);
     }
     let hours = mins / 60;
     if hours < 24 {
-        return match lang {
-            Language::Uk => format!("{hours} год тому"),
-            Language::En => format!("{hours}h ago"),
-            Language::Zh => format!("{hours} 小时前"),
-        };
+        return counts.hours_ago.format(hours as usize);
     }
-    let days = hours / 24;
-    match lang {
-        Language::Uk => format!("{days} дн тому"),
-        Language::En => format!("{days}d ago"),
-        Language::Zh => format!("{days} 天前"),
-    }
+    counts.days_ago.format((hours / 24) as usize)
 }
 
 pub fn format_size(bytes: u64, lang: Language) -> String {
     if bytes >= 1024 * 1024 {
         let mb = bytes as f64 / (1024.0 * 1024.0);
-        match lang {
-            Language::Uk => format!("{mb:.1} МБ"),
-            Language::En => format!("{mb:.1} MB"),
-            Language::Zh => format!("{mb:.1} MB"),
-        }
+        i18n::format(lang.text().size_mb, &[("size", &format_args!("{mb:.1}"))])
     } else {
         let kb = bytes.div_ceil(1024).max(1);
-        match lang {
-            Language::Uk => format!("{kb} КБ"),
-            Language::En => format!("{kb} KB"),
-            Language::Zh => format!("{kb} KB"),
-        }
+        i18n::format(lang.text().size_kb, &[("size", &kb)])
     }
 }
 
@@ -95,7 +40,7 @@ pub fn format_file_title_list(files: &[String], lang: Language) -> String {
     if files.len() == 1 {
         files[0].clone()
     } else {
-        quantity(files.len(), "файл", "файли", "файлів", "file", lang)
+        lang.counts().files.format(files.len())
     }
 }
 
@@ -105,14 +50,7 @@ pub fn format_file_title(rec: &ClipRecord, lang: Language) -> String {
 
 pub fn format_summary_title(rec: &ClipSummary, lang: Language) -> (String, String) {
     match rec.kind {
-        ClipKind::Image => (
-            match lang {
-                Language::Uk => "Знімок екрана".into(),
-                Language::En => "Screenshot".into(),
-                Language::Zh => "截图".into(),
-            },
-            String::new(),
-        ),
+        ClipKind::Image => (lang.text().screenshot.into(), String::new()),
         ClipKind::File => (format_file_title_list(&rec.files, lang), String::new()),
         ClipKind::Color => (rec.preview_text.trim().to_string(), String::new()),
         ClipKind::Code => {
@@ -164,85 +102,72 @@ pub fn format_text_preview(raw: &str) -> String {
     format!("{l1}\n{l2}")
 }
 
+fn image_meta(width: u32, height: u32, bytes: u64, age: &str, lang: Language) -> String {
+    i18n::format(
+        lang.text().image_meta,
+        &[
+            ("width", &width),
+            ("height", &height),
+            ("size", &format_size(bytes, lang)),
+            ("age", &age),
+        ],
+    )
+}
+
+fn source_meta(source: &str, detail: Option<&str>, age: &str, lang: Language) -> String {
+    match detail {
+        Some(detail) => i18n::format(
+            lang.text().source_detail_meta,
+            &[("source", &source), ("detail", &detail), ("age", &age)],
+        ),
+        None => i18n::format(
+            lang.text().source_meta,
+            &[("source", &source), ("age", &age)],
+        ),
+    }
+}
+
+fn file_meta(dir: Option<&str>, age: String, lang: Language) -> String {
+    match dir {
+        None | Some("") => age,
+        Some(dir) => source_meta(dir, None, &age, lang),
+    }
+}
+
 pub fn format_summary_meta(rec: &ClipSummary, now: i64, lang: Language) -> String {
     let age = time_ago(rec.updated_at, now, lang);
     match rec.kind {
-        ClipKind::Image => {
-            let kb = format_size(rec.byte_size, lang);
-            format!("{}×{} · {kb} · {age}", rec.image_width, rec.image_height)
-        }
-        ClipKind::File => {
-            let dir = rec.file_dir.as_deref().unwrap_or("");
-            if dir.is_empty() {
-                age
-            } else {
-                format!("{dir} · {age}")
-            }
-        }
+        ClipKind::Image => image_meta(rec.image_width, rec.image_height, rec.byte_size, &age, lang),
+        ClipKind::File => file_meta(rec.file_dir.as_deref(), age, lang),
         ClipKind::Text => {
-            let lines = rec.line_count;
-            let metric = if lines > 2 {
-                quantity(lines, "рядок", "рядки", "рядків", "line", lang)
+            let metric = if rec.line_count > 2 {
+                lang.counts().lines.format(rec.line_count)
             } else {
-                quantity(
-                    rec.text_chars,
-                    "символ",
-                    "символи",
-                    "символів",
-                    "character",
-                    lang,
-                )
+                lang.counts().characters.format(rec.text_chars)
             };
-            format!("{} · {metric} · {age}", rec.source_app)
+            source_meta(&rec.source_app, Some(&metric), &age, lang)
         }
-        _ => {
-            if let Some(ref code_lang) = rec.language {
-                format!("{} · {code_lang} · {age}", rec.source_app)
-            } else {
-                format!("{} · {age}", rec.source_app)
-            }
-        }
+        _ => source_meta(&rec.source_app, rec.language.as_deref(), &age, lang),
     }
 }
 
 pub fn format_clip_meta(rec: &ClipRecord, now: i64, lang: Language) -> String {
     let age = time_ago(rec.updated_at, now, lang);
     match rec.kind {
-        ClipKind::Image => {
-            let kb = format_size(rec.byte_size, lang);
-            format!("{}×{} · {kb} · {age}", rec.image_width, rec.image_height)
-        }
-        ClipKind::File => {
-            let dir = rec.file_dir.as_deref().unwrap_or("");
-            if dir.is_empty() {
-                age
-            } else {
-                format!("{dir} · {age}")
-            }
-        }
+        ClipKind::Image => image_meta(rec.image_width, rec.image_height, rec.byte_size, &age, lang),
+        ClipKind::File => file_meta(rec.file_dir.as_deref(), age, lang),
         ClipKind::Text => {
             let lines = rec.text_content.lines().count();
             let metric = if lines > 2 {
-                quantity(lines, "рядок", "рядки", "рядків", "line", lang)
+                lang.counts().lines.format(lines)
             } else {
-                quantity(
-                    rec.text_content.chars().count(),
-                    "символ",
-                    "символи",
-                    "символів",
-                    "character",
-                    lang,
-                )
+                lang.counts()
+                    .characters
+                    .format(rec.text_content.chars().count())
             };
-            format!("{} · {metric} · {age}", rec.source_app)
+            source_meta(&rec.source_app, Some(&metric), &age, lang)
         }
-        _ => {
-            if let Some(ref code_lang) = rec.language {
-                format!("{} · {code_lang} · {age}", rec.source_app)
-            } else {
-                format!("{} · {age}", rec.source_app)
-            }
-        }
+        _ => source_meta(&rec.source_app, rec.language.as_deref(), &age, lang),
     }
 }
 
@@ -265,35 +190,60 @@ mod tests {
     }
 
     #[test]
-    fn chinese_quantity_time_size_and_file_titles() {
-        assert_eq!(
-            quantity(3, "файл", "файли", "файлів", "file", Language::Zh),
-            "3 个文件"
-        );
-        assert_eq!(
-            quantity(5, "рядок", "рядки", "рядків", "line", Language::Zh),
-            "5 行"
-        );
-        assert_eq!(
-            quantity(12, "символ", "символи", "символів", "character", Language::Zh),
-            "12 个字符"
-        );
-        assert_eq!(
-            quantity(20, "запис", "записи", "записів", "item", Language::Zh),
-            "20 条"
-        );
+    fn chinese_counts_time_size_and_file_titles() {
+        let zh = Language::lookup("zh").unwrap();
+        let counts = zh.counts();
+        assert_eq!(counts.files.format(3), "3 个文件");
+        assert_eq!(counts.lines.format(5), "5 行");
+        assert_eq!(counts.characters.format(12), "12 个字符");
+        assert_eq!(counts.items.format(20), "20 条");
 
-        assert_eq!(time_ago(1_000, 1_030, Language::Zh), "刚刚");
-        assert_eq!(time_ago(1_000, 1_300, Language::Zh), "5 分钟前");
-        assert_eq!(time_ago(1_000, 8_200, Language::Zh), "2 小时前");
-        assert_eq!(time_ago(1_000, 260_200, Language::Zh), "3 天前");
+        assert_eq!(time_ago(1_000, 1_030, zh), "刚刚");
+        assert_eq!(time_ago(1_000, 1_300, zh), "5 分钟前");
+        assert_eq!(time_ago(1_000, 8_200, zh), "2 小时前");
+        assert_eq!(time_ago(1_000, 260_200, zh), "3 天前");
 
-        assert_eq!(format_size(512, Language::Zh), "1 KB");
-        assert_eq!(format_size(2 * 1024 * 1024, Language::Zh), "2.0 MB");
+        assert_eq!(format_size(512, zh), "1 KB");
+        assert_eq!(format_size(2 * 1024 * 1024, zh), "2.0 MB");
 
         let one = vec!["report.pdf".to_string()];
-        assert_eq!(format_file_title_list(&one, Language::Zh), "report.pdf");
+        assert_eq!(format_file_title_list(&one, zh), "report.pdf");
         let two = vec!["a.txt".to_string(), "b.txt".to_string()];
-        assert_eq!(format_file_title_list(&two, Language::Zh), "2 个文件");
+        assert_eq!(format_file_title_list(&two, zh), "2 个文件");
+    }
+
+    #[test]
+    fn ukrainian_counts_distinguish_teens_from_last_digits() {
+        let uk = Language::lookup("uk").unwrap();
+        let counts = uk.counts();
+        for (n, expected) in [
+            (0, "0 днів"),
+            (1, "1 день"),
+            (2, "2 дні"),
+            (5, "5 днів"),
+            (11, "11 днів"),
+            (14, "14 днів"),
+            (21, "21 день"),
+            (24, "24 дні"),
+            (112, "112 днів"),
+        ] {
+            assert_eq!(counts.days.format(n), expected);
+        }
+        assert_eq!(counts.files.format(101), "101 файл");
+        assert_eq!(counts.lines.format(23), "23 рядки");
+        assert_eq!(counts.characters.format(13), "13 символів");
+        assert_eq!(counts.items.format(111), "111 записів");
+        assert_eq!(time_ago(0, 60, uk), "1 хв тому");
+        assert_eq!(time_ago(0, 86_400, uk), "1 дн тому");
+        assert_eq!(format_size(1025, uk), "2 КБ");
+        assert_eq!(format_size(1536 * 1024, uk), "1.5 МБ");
+    }
+
+    #[test]
+    fn metadata_keeps_placeholders_in_source_names_literal() {
+        assert_eq!(
+            source_meta("{age}", Some("{source}"), "just now", Language::EN),
+            "{age} · {source} · just now"
+        );
     }
 }

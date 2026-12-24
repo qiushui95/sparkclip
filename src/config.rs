@@ -1,4 +1,5 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use crate::i18n::Language;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,69 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// `config.toml` alongside an existing database. In safe mode, implicit `Config::save()` calls
 /// (e.g. recent emoji, theme, update timestamps) never overwrite `config.toml` with defaults.
 static CONFIG_SAFE_MODE: AtomicBool = AtomicBool::new(false);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Language {
-    Uk,
-    En,
-    Zh,
-}
-
-impl<'de> Deserialize<'de> for Language {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Ok(Self::from_str_lossy(&raw))
-    }
-}
-
-impl Language {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Uk => "uk",
-            Self::En => "en",
-            Self::Zh => "zh",
-        }
-    }
-
-    pub fn from_str_lossy(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "uk" => Self::Uk,
-            "zh" | "zh-cn" | "zh-hans" => Self::Zh,
-            _ => Self::En,
-        }
-    }
-
-    pub fn to_u8(self) -> u8 {
-        match self {
-            Self::En => 0,
-            Self::Uk => 1,
-            Self::Zh => 2,
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Uk,
-            2 => Self::Zh,
-            _ => Self::En,
-        }
-    }
-
-    pub fn from_locale_tag(tag: &str) -> Self {
-        let lower = tag.trim().to_ascii_lowercase();
-        if lower.starts_with("zh") {
-            Self::Zh
-        } else if lower.starts_with("uk") {
-            Self::Uk
-        } else {
-            Self::En
-        }
-    }
-}
 
 pub fn detect_system_language() -> Language {
     use windows::Win32::Globalization::{
@@ -87,7 +25,7 @@ pub fn detect_system_language() -> Language {
         }
     };
     if len == 0 {
-        return Language::En;
+        return Language::EN;
     }
     let slice_len = len.min(buf.len());
     let end = buf[..slice_len]
@@ -237,7 +175,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            lang: Language::En,
+            lang: Language::EN,
             theme: ThemeMode::System,
             material: MaterialMode::Mica,
             accent: AccentMode::Auto,
@@ -323,11 +261,14 @@ fn is_inno_bootstrap_table(table: &toml::Table) -> bool {
     !table.is_empty() && table.keys().all(|k| k == "lang" || k == "startup")
 }
 
-/// Inno Setup writes exactly `lang` and `startup`. Because `theme` sits between `lang`
-/// and `startup` in `Config` serialization order, a prefix-truncated SparkClip config
-/// can never contain only `{"lang", "startup"}`.
+/// With existing history, only trust a canonical two-field installer config. `theme`
+/// sits between these keys in a full config, so a truncated prefix cannot match.
+/// Only codes actually written by sparkclip.iss qualify. Adding an app translation
+/// must not change which damaged configs can enable recording and retention pruning.
 fn is_exact_inno_bootstrap_table(table: &toml::Table) -> bool {
-    table.len() == 2 && table.contains_key("lang") && table.contains_key("startup")
+    table.len() == 2
+        && table.get("startup").is_some_and(toml::Value::is_bool)
+        && matches!(table.get("lang").and_then(toml::Value::as_str), Some("en" | "uk" | "zh"))
 }
 
 /// Safety-critical top, privacy/retention, and tail fields present in every full SparkClip
@@ -411,8 +352,12 @@ impl Config {
                 }
 
                 match toml::from_str::<Config>(&raw) {
-                    Ok(cfg) => {
+                    Ok(mut cfg) => {
                         if !is_complete {
+                            // Inno omits lang when its English fallback may mask an app-only locale.
+                            if !db_exists && !table.contains_key("lang") {
+                                cfg.lang = detect_lang();
+                            }
                             // Hydrate minimal Inno Setup bootstrap config to full schema on disk
                             let _ = cfg.save_to(path);
                         }
@@ -601,7 +546,7 @@ mod tests {
         let res_inno = Config::load_checked_from(&cfg_path, Some(&fake_db));
         assert!(!res_inno.corrupted, "Minimal Inno Setup config must remain compatible");
         assert!(!res_inno.config.needs_privacy_confirmation);
-        assert_eq!(res_inno.config.lang, Language::Uk);
+        assert_eq!(res_inno.config.lang.as_str(), "uk");
         assert!(res_inno.config.startup);
         // After hydration, full safety keys are now on disk and needs_privacy_confirmation is omitted
         let hydrated = fs::read_to_string(&cfg_path).unwrap();
@@ -622,7 +567,7 @@ mod tests {
         //    to disk across restart WITHOUT silently exiting Safe Mode until explicit confirm (R3-01).
         CONFIG_SAFE_MODE.store(true, Ordering::SeqCst);
         let mut cfg = Config::safe_mode_defaults();
-        cfg.lang = Language::Uk;
+        cfg.lang = Language::from_locale_tag("uk");
         cfg.excluded_apps.push("notepad.exe".into());
         cfg.save_explicit_to(&cfg_path).unwrap();
         assert!(
@@ -635,7 +580,7 @@ mod tests {
             restarted.corrupted,
             "Restart before Confirm must stay in Safe Mode (capture paused)"
         );
-        assert_eq!(restarted.config.lang, Language::Uk);
+        assert_eq!(restarted.config.lang.as_str(), "uk");
         assert!(
             restarted.config.excluded_apps.iter().any(|e| e == "notepad.exe"),
             "User-added excluded app must persist across restart in Safe Mode"
@@ -693,7 +638,7 @@ mod tests {
         fs::write(&v010_path, v010_toml).unwrap();
         let res_v010 = Config::load_checked_from(&v010_path, Some(&fake_db));
         assert!(!res_v010.corrupted, "Authentic v0.1.0 config must load cleanly");
-        assert_eq!(res_v010.config.lang, Language::Uk);
+        assert_eq!(res_v010.config.lang.as_str(), "uk");
         assert_eq!(res_v010.config.history_limit, 500);
 
         // 10. Failed Safe Mode confirmation (e.g. target path is a directory) MUST keep Safe Mode active
@@ -722,50 +667,121 @@ mod tests {
     }
 
     #[test]
-    fn language_roundtrip_locale_mapping_and_fresh_install_detection() {
-        assert_eq!(Language::Uk.as_str(), "uk");
-        assert_eq!(Language::En.as_str(), "en");
-        assert_eq!(Language::Zh.as_str(), "zh");
-
-        assert_eq!(Language::from_str_lossy("uk"), Language::Uk);
-        assert_eq!(Language::from_str_lossy("en"), Language::En);
-        assert_eq!(Language::from_str_lossy("zh"), Language::Zh);
-        assert_eq!(Language::from_str_lossy("zh-CN"), Language::Zh);
-        assert_eq!(Language::from_str_lossy("zh-Hans"), Language::Zh);
-        assert_eq!(Language::from_str_lossy("fr"), Language::En);
-
-        for lang in [Language::Uk, Language::En, Language::Zh] {
-            assert_eq!(Language::from_u8(lang.to_u8()), lang);
-        }
-        assert_eq!(Language::from_u8(99), Language::En);
-
-        assert_eq!(Language::from_locale_tag("zh-CN"), Language::Zh);
-        assert_eq!(Language::from_locale_tag("zh-TW"), Language::Zh);
-        assert_eq!(Language::from_locale_tag("uk-UA"), Language::Uk);
-        assert_eq!(Language::from_locale_tag("en-US"), Language::En);
-        assert_eq!(Language::from_locale_tag("ja-JP"), Language::En);
-
+    fn existing_history_requires_canonical_installer_bootstrap() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        let missing_db = dir.path().join("history.db");
+        let path = dir.path().join("config.toml");
+        let db = dir.path().join("history.db");
+        fs::write(&db, b"sqlite").unwrap();
+        let load = || {
+            Config::load_checked_from_with_detector(&path, Some(&db), || {
+                panic!("must not detect a language with existing history")
+            })
+        };
 
-        // Fresh install (NotFound + !db_exists): auto-detect and persist
-        let fresh = Config::load_checked_from_with_detector(&cfg_path, Some(&missing_db), || {
-            Language::Zh
-        });
-        assert!(!fresh.corrupted);
-        assert_eq!(fresh.config.lang, Language::Zh);
-        let persisted = fs::read_to_string(&cfg_path).unwrap();
-        assert!(persisted.contains("lang = \"zh\""));
+        for raw in [
+            "startup = true",
+            "lang = 'en'",
+            "lang = 'qzz'\nstartup = true",
+            "lang = 'auto'\nstartup = true",
+            "lang = ''\nstartup = false",
+            "lang = ' uk '\nstartup = false",
+            "lang = 'EN'\nstartup = true",
+            "lang = 1\nstartup = true",
+            "lang = 'en'\nstartup = 'false'",
+            "lang = 'en'\nstartup = true\nexcluded_apps = []",
+            "lang = 'uk'\nstartup = tr",
+        ] {
+            fs::write(&path, raw).unwrap();
+            let res = load();
+            assert!(res.corrupted && res.config.needs_privacy_confirmation, "{raw}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
 
-        // Existing valid config is never overwritten by system locale
-        let existing =
-            Config::load_checked_from_with_detector(&cfg_path, Some(&missing_db), || Language::Uk);
-        assert!(!existing.corrupted);
-        assert_eq!(existing.config.lang, Language::Zh);
+        for code in ["en", "uk", "zh"] {
+            let lang = Language::lookup(code).unwrap();
+            let raw = format!("lang = \"{code}\"\r\nstartup = false\r\n");
+            fs::write(&path, raw).unwrap();
+            let res = load();
+            assert!(!res.corrupted);
+            assert_eq!(res.config.lang, lang);
+            assert!(!res.config.startup);
+            let hydrated = fs::read_to_string(&path).unwrap();
+            assert!(has_required_safety_keys(&hydrated.parse().unwrap()));
+        }
+    }
 
-        // Smoke test real Win32 call
+    #[test]
+    fn unknown_language_in_full_config_preserves_privacy_and_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let db = dir.path().join("history.db");
+        fs::write(&db, b"sqlite").unwrap();
+        for needs_privacy_confirmation in [false, true] {
+            let cfg = Config {
+                needs_privacy_confirmation,
+                history_limit: 77,
+                retention_days: 3,
+                ignore_passwords: false,
+                excluded_apps: vec!["private.exe".into()],
+                ..Config::default()
+            };
+            let mut table = toml::Table::try_from(&cfg).unwrap();
+            table.insert("lang".into(), "qzz".into());
+            let raw = toml::to_string(&table).unwrap();
+            fs::write(&path, &raw).unwrap();
+            let res = Config::load_checked_from_with_detector(&path, Some(&db), || {
+                panic!("an existing config must not trigger locale detection")
+            });
+            assert_eq!(res.corrupted, needs_privacy_confirmation);
+            assert_eq!(res.config.needs_privacy_confirmation, needs_privacy_confirmation);
+            assert_eq!(res.config.lang, Language::EN);
+            assert_eq!(res.config.history_limit, cfg.history_limit);
+            assert_eq!(res.config.retention_days, cfg.retention_days);
+            assert!(!res.config.ignore_passwords);
+            assert_eq!(res.config.excluded_apps, cfg.excluded_apps);
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn fresh_install_detects_once_unless_installer_supplies_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let db = dir.path().join("history.db");
+        let reload = || {
+            Config::load_checked_from_with_detector(&path, Some(&db), || {
+                panic!("must not replace a saved language")
+            })
+        };
+
+        for bootstrap in [None, Some("startup = true\r\n")] {
+            if let Some(raw) = bootstrap {
+                fs::write(&path, raw).unwrap();
+            }
+            let fresh = Config::load_checked_from_with_detector(&path, Some(&db), || {
+                Language::from_locale_tag("uk-UA")
+            });
+            assert!(!fresh.corrupted);
+            assert_eq!(fresh.config.lang.as_str(), "uk");
+            let persisted = reload();
+            assert!(!persisted.corrupted);
+            assert_eq!(persisted.config.lang, fresh.config.lang);
+            assert_eq!(persisted.config.startup, bootstrap.is_some());
+        }
+
+        fs::write(&path, "lang = 'en'\nstartup = true").unwrap();
+        let explicit = reload();
+        assert!(!explicit.corrupted);
+        assert_eq!(explicit.config.lang, Language::EN);
+        assert!(explicit.config.startup);
+    }
+
+    #[test]
+    fn windows_locale_mapping() {
+        assert_eq!(Language::from_locale_tag("zh-CN").as_str().split('-').next(), Some("zh"));
+        assert_eq!(Language::from_locale_tag("en-US").as_str().split('-').next(), Some("en"));
+        assert_eq!(Language::from_locale_tag("qzz-ZZ"), Language::EN);
         let detected = detect_system_language();
-        assert!(matches!(detected, Language::Uk | Language::En | Language::Zh));
+        assert!(Language::all().any(|lang| lang == detected));
     }
 }

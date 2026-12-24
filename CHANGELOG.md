@@ -2,6 +2,12 @@
 
 All notable changes to **SparkClip** are documented in this file.
 
+## [Unreleased]
+
+- Choose English, Ukrainian, or Simplified Chinese from a scrollable language list. Search emoji and symbols across languages without switching the interface.
+- Added automatic language selection on first launch, English fallback for unavailable translations, and language-specific plural forms. Contributors can add an app language with a single translation file.
+- Fixed a case where a damaged installer configuration could enable clipboard capture and history cleanup instead of entering Safe Mode.
+
 ## [0.1.4] - 2026-12-23
 
 ### Highlights

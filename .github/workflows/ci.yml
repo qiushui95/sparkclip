@@ -34,7 +34,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
+      - name: Verify translation catalogs and run unit tests
         run: cargo test --locked
 
       - name: Run Clippy

@@ -1,7 +1,8 @@
 use crate::app::controller::{latest_current_paste_feedback, parse_context_clip_id, Controller};
 use crate::app::workers::{OcrMailbox, PasteErrorMailbox, UpdateMailbox};
-use crate::config::{AccentMode, Config, Language, MaterialMode, ThemeMode, WindowPosition};
+use crate::config::{AccentMode, Config, MaterialMode, ThemeMode, WindowPosition};
 use crate::diagnostics;
+use crate::i18n::Language;
 use crate::storage::classifier::ClipKind;
 use crate::storage::db::Database;
 use crate::transform::{apply_transform, TransformKind};
@@ -119,12 +120,8 @@ fn register_window_and_section_callbacks(
                 _ if s.starts_with("__hotkey_failed:") => {
                     let hk = &s["__hotkey_failed:".len()..];
                     let mut c = ctrl.borrow_mut();
-                    let msg = match c.config.lang {
-                        Language::Uk => format!("Гаряча клавіша {hk} вже зайнята іншою програмою"),
-                        Language::En => format!("Hotkey {hk} is already in use by another app"),
-                        Language::Zh => format!("快捷键 {hk} 已被其他应用占用"),
-                    };
-                    c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                    let msg = c.config.lang.text().hotkey_in_use.replace("{hotkey}", hk);
+                    c.show_notice(&app, &msg, true, false, app.as_weak(), &ctrl);
                     return;
                 }
                 "__open_clear" => {
@@ -169,20 +166,15 @@ fn register_window_and_section_callbacks(
                     if let Some(fb) =
                         latest_current_paste_feedback(drained, cur_seq, cur_clip_seq)
                     {
-                        let msg = c.t(&fb.uk, &fb.en, &fb.zh).to_string();
+                        let msg = fb.message.text(c.config.lang);
+                        let is_error = fb.message.is_error();
                         if c.popup_visible {
-                            c.show_notice(&app, msg, fb.is_error, false, app.as_weak(), &ctrl);
+                            c.show_notice(&app, msg, is_error, false, app.as_weak(), &ctrl);
                         } else {
                             // Popup is already hidden after async paste: show non-intrusive
                             // Windows tray notification AND queue toast for next reopen.
-                            c.service.show_tray_notice("SparkClip", &msg, fb.is_error);
-                            c.pending_paste_error = Some((
-                                fb.paste_seq,
-                                fb.expected_clip_seq,
-                                msg,
-                                fb.is_error,
-                                std::time::Instant::now(),
-                            ));
+                            c.service.show_tray_notice("SparkClip", msg, is_error);
+                            c.pending_paste_error = Some((fb, std::time::Instant::now()));
                         }
                     }
                     return;
@@ -215,43 +207,19 @@ fn register_window_and_section_callbacks(
                                 app.set_editor_text(text.into());
                                 app.set_page("editor".into());
                                 let msg = if copied {
-                                    c.t(
-                                        "Текст розпізнано й скопійовано",
-                                        "Text recognized and copied",
-                                        "文字已识别并复制",
-                                    )
+                                    c.config.lang.text().ocr_copied
                                 } else {
-                                    c.t(
-                                        "Текст розпізнано (не вдалося скопіювати)",
-                                        "Text recognized (clipboard copy failed)",
-                                        "文字已识别（复制到剪贴板失败）",
-                                    )
-                                }
-                                .to_string();
+                                    c.config.lang.text().ocr_copy_failed
+                                };
                                 c.show_notice(&app, msg, !copied, false, app.as_weak(), &ctrl);
                             }
                             Err(err) => {
                                 let msg = if err == "no_text" {
-                                    c.t(
-                                        "На зображенні не знайдено тексту",
-                                        "No text found in image",
-                                        "图片中未识别到文字",
-                                    )
-                                    .to_string()
+                                    c.config.lang.text().ocr_no_text
                                 } else if err == "no_language_pack" {
-                                    c.t(
-                                        "Не знайдено мовних пакетів OCR у Windows",
-                                        "No Windows OCR language pack installed",
-                                        "未安装 Windows OCR 语言包",
-                                    )
-                                    .to_string()
+                                    c.config.lang.text().ocr_missing_language_pack
                                 } else {
-                                    c.t(
-                                        "Помилка розпізнавання тексту",
-                                        "OCR recognition failed",
-                                        "文字识别失败",
-                                    )
-                                    .to_string()
+                                    c.config.lang.text().ocr_failed
                                 };
                                 c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                             }
@@ -285,21 +253,13 @@ fn register_window_and_section_callbacks(
                             if manual {
                                 c.latest_release = None;
                                 c.sync_settings_props(&app);
-                                let msg = c
-                                    .t("У вас остання версія", "You're up to date", "已是最新版本")
-                                    .to_string();
+                                let msg = c.config.lang.text().update_current;
                                 c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
                             }
                         }
                         Err(_) => {
                             if manual {
-                                let msg = c
-                                    .t(
-                                        "Не вдалося перевірити оновлення",
-                                        "Could not check for updates",
-                                        "检查更新失败",
-                                    )
-                                    .to_string();
+                                let msg = c.config.lang.text().update_check_failed;
                                 c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                             }
                         }
@@ -594,9 +554,9 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
                     .unwrap_or(false)
             };
             let msg = if ok {
-                c.t("Скопійовано", "Copied", "已复制").to_string()
+                c.config.lang.text().copied
             } else {
-                c.t("Не вдалося скопіювати", "Copy failed", "复制失败").to_string()
+                c.config.lang.text().copy_failed
             };
             c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
         });
@@ -635,9 +595,9 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
                 c.render_current_section(&app);
             }
             let msg = if pinned_now {
-                c.t("Закріплено", "Pinned", "已固定").to_string()
+                c.config.lang.text().item_pinned
             } else {
-                c.t("Відкріплено", "Unpinned", "已取消固定").to_string()
+                c.config.lang.text().item_unpinned
             };
             c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
             app.invoke_focus_search();
@@ -664,7 +624,7 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
                     app.set_page("list".into());
                 }
                 c.render_current_section(&app);
-                let msg = c.t("Запис видалено", "Item deleted", "已删除条目").to_string();
+                let msg = c.config.lang.text().item_deleted;
                 c.show_notice(&app, msg, false, true, app.as_weak(), &ctrl);
                 app.invoke_focus_search();
             }
@@ -694,9 +654,7 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
                     app.invoke_focus_search();
                 }
                 Some(Err(_)) => {
-                    let msg = c
-                        .t("Не вдалося повернути запис", "Failed to restore item", "撤销删除失败")
-                        .to_string();
+                    let msg = c.config.lang.text().restore_failed;
                     c.show_notice(&app, msg, true, true, app.as_weak(), &ctrl);
                 }
                 None => {}
@@ -818,9 +776,9 @@ fn register_preview_editor_and_tools_callbacks(
             let _ = c.next_paste_seq();
             let ok = write_text(text.as_str()).is_written();
             let msg = if ok {
-                c.t("Скопійовано", "Copied", "已复制").to_string()
+                c.config.lang.text().copied
             } else {
-                c.t("Не вдалося скопіювати", "Copy failed", "复制失败").to_string()
+                c.config.lang.text().copy_failed
             };
             c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
         });
@@ -968,14 +926,12 @@ fn register_preview_editor_and_tools_callbacks(
                 }
                 match res {
                     Ok(Some(_dest)) => {
-                        let msg = c.t("Зображення збережено", "Image saved", "图片已保存").to_string();
+                        let msg = c.config.lang.text().image_saved;
                         c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
                     }
                     Ok(None) => {}
                     Err(_) => {
-                        let msg = c
-                            .t("Не вдалося зберегти PNG", "Failed to save PNG", "保存 PNG 失败")
-                            .to_string();
+                        let msg = c.config.lang.text().png_save_failed;
                         c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                     }
                 }
@@ -1043,19 +999,10 @@ fn register_preview_editor_and_tools_callbacks(
                 app.set_editor_text(transformed.into());
                 app.set_page("editor".into());
                 let msg = if copied {
-                    c.t(
-                        "Перетворено й скопійовано",
-                        "Transformed and copied",
-                        "已转换并复制",
-                    )
+                    c.config.lang.text().transform_copied
                 } else {
-                    c.t(
-                        "Перетворено (не вдалося скопіювати)",
-                        "Transformed (clipboard copy failed)",
-                        "已转换（复制到剪贴板失败）",
-                    )
-                }
-                .to_string();
+                    c.config.lang.text().transform_copy_failed
+                };
                 c.show_notice(&app, msg, !copied, false, app.as_weak(), &ctrl);
             }
         });
@@ -1101,9 +1048,9 @@ fn register_context_menu_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller
                 .map(|r| c.write_clip_to_clipboard(&r, false).is_written())
                 .unwrap_or(false);
             let msg = if ok {
-                c.t("Скопійовано", "Copied", "已复制").to_string()
+                c.config.lang.text().copied
             } else {
-                c.t("Не вдалося скопіювати", "Copy failed", "复制失败").to_string()
+                c.config.lang.text().copy_failed
             };
             c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
         } else if act == "toggle-pin" {
@@ -1114,9 +1061,9 @@ fn register_context_menu_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller
             c.reload_from_db();
             c.render_current_section(&app);
             let msg = if pinned_now {
-                c.t("Закріплено", "Pinned", "已固定").to_string()
+                c.config.lang.text().item_pinned
             } else {
-                c.t("Відкріплено", "Unpinned", "已取消固定").to_string()
+                c.config.lang.text().item_unpinned
             };
             c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
             app.invoke_focus_search();
@@ -1125,7 +1072,7 @@ fn register_context_menu_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller
             if c.delete_clip_for_undo(id).is_some() {
                 c.reload_from_db();
                 c.render_current_section(&app);
-                let msg = c.t("Запис видалено", "Item deleted", "已删除条目").to_string();
+                let msg = c.config.lang.text().item_deleted;
                 c.show_notice(&app, msg, false, true, app.as_weak(), &ctrl);
                 app.invoke_focus_search();
             }
@@ -1191,13 +1138,14 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
         app.on_set_lang(move |lang| {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
-            let parsed = Language::from_str_lossy(lang.as_str());
+            let Some(parsed) = Language::lookup(lang.as_str()) else { return };
             if c.commit_config_change(&app, &ctrl, |cfg| {
                 cfg.lang = parsed;
             }) {
                 // Only updates tray language; NEVER overwrites TRAY_PAUSED (R3-06).
                 c.service.update_tray_language(c.config.lang);
                 c.apply_theme(&app);
+                c.sync_settings_props(&app);
                 c.render_current_section(&app);
             }
         });
@@ -1221,11 +1169,7 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                             cfg.startup = false;
                         },
                         || remove_elevated_task().is_ok() && set_autostart(false),
-                        (
-                            "Не вдалося оновити автозапуск у Windows",
-                            "Failed to update Windows startup setting",
-                            "更新 Windows 开机自启设置失败",
-                        ),
+                        |text| text.startup_update_failed,
                     );
                 } else {
                     c.focus_timer.stop();
@@ -1241,9 +1185,7 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                             let _ = set_autostart(false);
                         }
                     } else {
-                        let msg = c
-                            .t("Запит UAC скасовано", "UAC prompt cancelled", "已取消 UAC 授权")
-                            .to_string();
+                        let msg = c.config.lang.text().uac_cancelled;
                         c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                     }
                 }
@@ -1256,11 +1198,7 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                         cfg.startup = next;
                     },
                     || set_autostart(next),
-                    (
-                        "Не вдалося оновити автозапуск у Windows",
-                        "Failed to update Windows startup setting",
-                        "更新 Windows 开机自启设置失败",
-                    ),
+                    |text| text.startup_update_failed,
                 );
             }
             c.sync_settings_props(&app);
@@ -1279,9 +1217,7 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                     if c.popup_visible {
                         c.start_focus_watcher(&app, &ctrl);
                     }
-                    let msg = c
-                        .t("Запит UAC скасовано", "UAC prompt cancelled", "已取消 UAC 授权")
-                        .to_string();
+                    let msg = c.config.lang.text().uac_cancelled;
                     c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 }
             } else if is_running_elevated() {
@@ -1296,19 +1232,9 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                         remove_elevated_task().is_ok()
                             && (!restore_hkcu_startup || set_autostart(true))
                     },
-                    (
-                        "Не вдалося вимкнути режим Адміністратора",
-                        "Failed to disable Administrator mode",
-                        "关闭管理员模式失败",
-                    ),
+                    |text| text.admin_disable_failed,
                 ) {
-                    let msg = c
-                        .t(
-                            "Вимкнено (застосується після перезапуску)",
-                            "Disabled (takes effect after restart)",
-                            "已关闭（重启后生效）",
-                        )
-                        .to_string();
+                    let msg = c.config.lang.text().admin_restart_required;
                     c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
                 }
                 c.sync_settings_props(&app);
@@ -1325,19 +1251,11 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                         if c.config.startup {
                             let _ = set_autostart(true);
                         }
-                        let msg = c
-                            .t(
-                                "Режим Адміністратора вимкнено",
-                                "Administrator mode disabled",
-                                "已关闭管理员模式",
-                            )
-                            .to_string();
+                        let msg = c.config.lang.text().admin_disabled;
                         c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
                     }
                 } else {
-                    let msg = c
-                        .t("Запит UAC скасовано", "UAC prompt cancelled", "已取消 UAC 授权")
-                        .to_string();
+                    let msg = c.config.lang.text().uac_cancelled;
                     c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 }
                 c.sync_settings_props(&app);
@@ -1359,26 +1277,12 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                     cfg.disable_win_clipboard = next;
                 },
                 || set_windows_clipboard_history_disabled(next),
-                (
-                    "Не вдалося оновити налаштування реєстру Windows",
-                    "Failed to update Windows registry setting",
-                    "更新 Windows 注册表设置失败",
-                ),
+                |text| text.registry_update_failed,
             ) {
                 let msg = if next {
-                    c.t(
-                        "Вбудований Windows Win+V вимкнено",
-                        "Built-in Windows Win+V disabled",
-                        "已禁用系统自带 Windows Win+V",
-                    )
-                    .to_string()
+                    c.config.lang.text().win_clipboard_disabled
                 } else {
-                    c.t(
-                        "Вбудований Windows Win+V увімкнено",
-                        "Built-in Windows Win+V re-enabled",
-                        "已重新启用系统自带 Windows Win+V",
-                    )
-                    .to_string()
+                    c.config.lang.text().win_clipboard_restored
                 };
                 c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
             }
@@ -1401,19 +1305,9 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                     c.config.replace_win_emoji,
                 );
                 let msg = if next {
-                    c.t(
-                        "Win+. та Win+; відкривають емодзі SparkClip",
-                        "Win+. & Win+; now open SparkClip emoji",
-                        "已启用 Win+. 和 Win+; 打开 SparkClip 表情",
-                    )
-                    .to_string()
+                    c.config.lang.text().emoji_hotkeys_enabled
                 } else {
-                    c.t(
-                        "Системні Win+. та Win+; відновлено (для GIF)",
-                        "Restored Windows Win+. & Win+; (for GIFs)",
-                        "已恢复系统默认 Win+. 和 Win+;（可用于 GIF）",
-                    )
-                    .to_string()
+                    c.config.lang.text().emoji_hotkeys_restored
                 };
                 c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
                 c.sync_settings_props(&app);
@@ -1552,13 +1446,7 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
             if !exe.to_ascii_lowercase().ends_with(".exe")
                 || exe.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
             {
-                let msg = c
-                    .t(
-                        "Укажіть назву файлу з розширенням .exe",
-                        "Enter a filename ending in .exe",
-                        "请输入以 .exe 结尾的程序文件名",
-                    )
-                    .to_string();
+                let msg = c.config.lang.text().invalid_exe;
                 c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 return;
             }
@@ -1567,9 +1455,7 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                 .iter()
                 .any(|e| e.eq_ignore_ascii_case(exe))
             {
-                let msg = c
-                    .t("Програма вже у списку", "Already excluded", "该应用已在排除列表中")
-                    .to_string();
+                let msg = c.config.lang.text().already_excluded;
                 c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 return;
             }
@@ -1751,19 +1637,12 @@ fn register_updater_and_diagnostics_callbacks(
                 return;
             };
             app.set_update_downloading(true);
-            let downloading_msg = ctrl
-                .borrow()
-                .t(
-                    "Завантаження та перевірка SHA-256…",
-                    "Downloading & verifying SHA-256…",
-                    "正在下载并校验 SHA-256…",
-                )
-                .to_string();
-            app.set_update_status(downloading_msg.into());
+            let lang = ctrl.borrow().config.lang;
+            app.set_update_status(lang.text().update_downloading.into());
 
             let weak_cb = app.as_weak();
             std::thread::spawn(move || {
-                let res = download_and_launch_update(&rel);
+                let res = download_and_launch_update(&rel, lang);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak_cb.upgrade() {
                         match res {

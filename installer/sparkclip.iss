@@ -104,6 +104,18 @@ begin
   Result := Exec('schtasks.exe', '/Query /TN "SparkClipElevated"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
+{ English is also Setup's fallback. Unless /LANG was supplied, defer to the app
+  on Windows UI languages not covered by [Languages]. The low 10 bits of a
+  LANGID identify the primary language (English, Ukrainian, Chinese). }
+function IsEnglishFallback: Boolean;
+var
+  PrimaryLanguage: Integer;
+begin
+  PrimaryLanguage := GetUILanguage and $3FF;
+  Result := (ExpandConstant('{param:LANG|}') = '') and
+    (PrimaryLanguage <> $09) and (PrimaryLanguage <> $22) and (PrimaryLanguage <> $04);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   CfgDir, CfgFile, LangCode, StartupVal, TomlText: string;
@@ -134,15 +146,17 @@ begin
         LangCode := 'uk'
       else if ActiveLanguage = 'chinesesimplified' then
         LangCode := 'zh'
+      else if IsEnglishFallback then
+        LangCode := ''
       else
         LangCode := 'en';
       if WizardIsTaskSelected('autostart') then
         StartupVal := 'true'
       else
         StartupVal := 'false';
-      TomlText :=
-        'lang = "' + LangCode + '"' + #13#10 +
-        'startup = ' + StartupVal + #13#10;
+      TomlText := 'startup = ' + StartupVal + #13#10;
+      if LangCode <> '' then
+        TomlText := 'lang = "' + LangCode + '"' + #13#10 + TomlText;
       SaveStringToFile(CfgFile, TomlText, False);
     end;
   end;

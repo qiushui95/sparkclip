@@ -10,7 +10,8 @@ use crate::app::runtime_policy::RuntimePolicy;
 use crate::app::workers::{
     spawn_search_norm_backfill_worker, start_workers, OcrMailbox, PasteErrorMailbox, UpdateMailbox,
 };
-use crate::config::{Config, Language, WindowPosition};
+use crate::config::{Config, WindowPosition};
+use crate::i18n;
 use crate::storage::db::Database;
 use crate::storage::image_lifecycle::ImageLifecycle;
 use crate::win32::service::set_recording_paused;
@@ -48,29 +49,12 @@ pub fn run_app(
     let db = match Database::open(&db_path, &images_dir) {
         Ok(d) => Arc::new(Mutex::new(d)),
         Err(err) => {
-            let title = match config.lang {
-                Language::Uk => "SparkClip — Помилка бази даних",
-                Language::En => "SparkClip — Database Error",
-                Language::Zh => "SparkClip — 数据库错误",
-            };
-            let msg = match config.lang {
-                Language::Uk => format!(
-                    "Не вдалося відкрити базу даних SparkClip:\n{}\n\nПричина: {}\n\nПеревірте права доступу, вільне місце на диску або чи файл не заблоковано іншим процесом.",
-                    db_path.display(),
-                    err
-                ),
-                Language::En => format!(
-                    "Failed to open the SparkClip database:\n{}\n\nReason: {}\n\nCheck folder permissions, available disk space, or whether another process is locking the file.",
-                    db_path.display(),
-                    err
-                ),
-                Language::Zh => format!(
-                    "无法打开 SparkClip 数据库：\n{}\n\n原因：{}\n\n请检查文件夹权限、可用磁盘空间，或确认文件未被其他进程占用。",
-                    db_path.display(),
-                    err
-                ),
-            };
-            show_fatal_error_dialog(title, &msg);
+            let text = config.lang.text();
+            let msg = i18n::format(
+                text.database_error,
+                &[("path", &db_path.display()), ("error", &err)],
+            );
+            show_fatal_error_dialog(text.database_error_title, &msg);
             std::process::exit(1);
         }
     };

@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod diagnostics;
+mod i18n;
 mod search;
 mod storage;
 mod transform;
@@ -82,9 +83,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "-m");
 
     if let Err(err) = dcomp_backend::install() {
+        let text = Config::load_checked().config.lang.text();
         show_fatal_error_dialog(
-            "SparkClip — Startup Error",
-            &format!("Failed to initialize the native DirectComposition UI backend:\n{err}"),
+            text.startup_error_title,
+            &i18n::format(text.startup_error, &[("error", &err)]),
         );
         return Err(err);
     }

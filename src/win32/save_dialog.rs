@@ -1,4 +1,4 @@
-use crate::config::Language;
+use crate::i18n::Language;
 use crate::win32::system::to_wide;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -9,12 +9,17 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 
 fn png_filter_wide(lang: Language) -> Vec<u16> {
-    let raw = match lang {
-        Language::En => "PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0\0",
-        Language::Uk => "Зображення PNG (*.png)\0*.png\0Усі файли (*.*)\0*.*\0\0",
-        Language::Zh => "PNG 图片 (*.png)\0*.png\0所有文件 (*.*)\0*.*\0\0",
-    };
-    raw.encode_utf16().collect()
+    let text = lang.text();
+    // Only the display names are localized; Win32 expects pairs and a final empty string.
+    [
+        text.png_image,
+        " (*.png)\0*.png\0",
+        text.png_all_files,
+        " (*.*)\0*.*\0\0",
+    ]
+    .into_iter()
+    .flat_map(str::encode_utf16)
+    .collect()
 }
 
 pub fn save_png_dialog(
@@ -63,23 +68,29 @@ mod tests {
 
     #[test]
     fn png_filter_builds_double_nul_terminated_strings_for_all_languages() {
-        let cases = [
-            (Language::En, "PNG Image (*.png)", "All Files (*.*)"),
-            (Language::Uk, "Зображення PNG (*.png)", "Усі файли (*.*)"),
-            (Language::Zh, "PNG 图片 (*.png)", "所有文件 (*.*)"),
-        ];
-        for (lang, png_label, all_label) in cases {
+        for lang in Language::all() {
+            let text = lang.text();
             let wide = png_filter_wide(lang);
-            assert!(wide.len() >= 2);
-            assert_eq!(&wide[wide.len() - 2..], &[0, 0]);
             let decoded = String::from_utf16(&wide).expect("valid utf-16");
             let parts: Vec<&str> = decoded.split('\0').collect();
-            assert_eq!(parts[0], png_label);
+            assert_eq!(parts.len(), 6);
+            assert_eq!(parts[0], format!("{} (*.png)", text.png_image));
             assert_eq!(parts[1], "*.png");
-            assert_eq!(parts[2], all_label);
-            assert_eq!(parts[3], "*.*");
-            assert_eq!(parts[4], "");
-            assert_eq!(parts[5], "");
+            assert_eq!(parts[2], format!("{} (*.*)", text.png_all_files));
+            assert_eq!(&parts[3..], &["*.*", "", ""]);
+        }
+    }
+
+    #[test]
+    fn png_filter_preserves_localized_labels() {
+        for (code, png, all) in [
+            ("en", "PNG Image", "All Files"),
+            ("uk", "Зображення PNG", "Усі файли"),
+            ("zh", "PNG 图片", "所有文件"),
+        ] {
+            let lang = Language::lookup(code).unwrap();
+            let decoded = String::from_utf16(&png_filter_wide(lang)).unwrap();
+            assert_eq!(decoded, format!("{png} (*.png)\0*.png\0{all} (*.*)\0*.*\0\0"));
         }
     }
 }

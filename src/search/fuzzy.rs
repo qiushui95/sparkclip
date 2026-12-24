@@ -1,5 +1,4 @@
-/// Fast multilingual (English, Ukrainian & Chinese) normalized search matching Plyn's ranking contract:
-/// 0 = exact prefix, 1 = contiguous substring, 2+span = bounded subsequence (max gap 4 chars).
+/// Apply the same case and apostrophe folding as the compiled catalog search labels.
 pub fn normalize(text: &str) -> String {
     text.to_lowercase()
         .chars()
@@ -10,6 +9,8 @@ pub fn normalize(text: &str) -> String {
         .collect()
 }
 
+/// Plyn's ranking contract: 0 = exact prefix, 1 = contiguous substring,
+/// 2+span = bounded subsequence (max gap 4 chars).
 pub fn match_score(haystack: &str, normalized_query: &str) -> Option<usize> {
     if normalized_query.is_empty() {
         return Some(0);

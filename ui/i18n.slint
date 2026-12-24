@@ -1,219 +1,153 @@
+export struct LanguageOption {
+    code: string,
+    name: string,
+    font: string,
+}
+
 export global I18n {
-    in property <string> lang: "en";
+    in property <int> language-index: -1;
+    in property <[LanguageOption]> languages;
 
-    pure function pick(en: string, uk: string, zh: string) -> string {
-        if root.lang == "uk" { return uk; }
-        if root.lang == "zh" { return zh; }
-        return en;
-    }
-
-    // Tabs
-    out property <string> tab-history: pick("Clipboard", "Буфер", "剪贴板");
-    out property <string> tab-pinned: pick("Pinned", "Закріплені", "已固定");
-    out property <string> tab-emoji: pick("Emoji", "Емодзі", "表情");
-    out property <string> tab-symbols: pick("Symbols", "Символи", "符号");
-
-    // Search placeholders
-    out property <string> search-history: pick("Search clipboard…", "Пошук у буфері…", "搜索剪贴板…");
-    out property <string> search-pinned: pick("Search pinned…", "Пошук у закріплених…", "搜索已固定项…");
-    out property <string> search-emoji: pick("Search emoji…", "Пошук емодзі…", "搜索表情…");
-    out property <string> search-symbols: pick("Symbols and kaomoji…", "Символи та каомодзі…", "搜索符号与颜文字…");
-
-    // Filter types
-    out property <string> type-all: pick("All", "Усі", "全部");
-    out property <string> type-text: pick("Text", "Текст", "文本");
-    out property <string> type-image: pick("Images", "Зображення", "图片");
-    out property <string> type-code: pick("Code", "Код", "代码");
-    out property <string> type-url: "URL";
-    out property <string> type-color: pick("Colors", "Кольори", "颜色");
-    out property <string> type-file: pick("Files", "Файли", "文件");
-
-    // Pause banner
-    out property <string> recording-paused: pick("Recording paused", "Запис на паузі", "已暂停记录");
-    out property <string> safe-mode-paused: pick("Config corrupted — capture paused", "Конфіг пошкоджено — запис на паузі", "配置已损坏 — 已暂停记录");
-    out property <string> resume: pick("Resume", "Відновити", "恢复");
-    out property <string> safe-mode-confirm: pick("Confirm", "Підтвердити", "确认");
-    out property <string> pause-recording: pick("Pause recording", "Призупинити запис", "暂停记录");
-    out property <string> resume-recording: pick("Resume recording", "Відновити запис", "恢复记录");
-
-    // Footer & common actions
-    out property <string> select: pick("Select", "Вибір", "选择");
-    out property <string> paste: pick("Paste", "Вставити", "粘贴");
-    out property <string> as-text: pick("As text", "Як текст", "纯文本粘贴");
-    out property <string> preview: pick("Preview", "Перегляд", "预览");
-    out property <string> copy: pick("Copy", "Копіювати", "复制");
-    out property <string> copy-path: pick("Copy path", "Копіювати шлях", "复制路径");
-    out property <string> pin: pick("Pin", "Закріпити", "固定");
-    out property <string> unpin: pick("Unpin", "Відкріпити", "取消固定");
-    out property <string> delete: pick("Delete", "Видалити", "删除");
-    out property <string> undo: pick("Undo", "Повернути", "撤销");
-    out property <string> cancel: pick("Cancel", "Скасувати", "取消");
-    out property <string> clear: pick("Clear", "Очистити", "清空");
-    out property <string> clear-unpinned-ellipsis: pick("Clear unpinned…", "Очистити незакріплене…", "清空未固定项…");
-    out property <string> clear-ellipsis: pick("Clear…", "Очистити…", "清空…");
-    out property <string> close: pick("Close", "Закрити", "关闭");
-    out property <string> clear-search: pick("Clear search", "Скинути пошук", "清除搜索");
-    out property <string> shortcuts: pick("Shortcuts", "Клавіші", "快捷键");
-    out property <string> settings: pick("Settings", "Налаштування", "设置");
-    out property <string> quick-preview: pick("Quick preview", "Швидкий перегляд", "快速预览");
-    out property <string> editor: pick("Editor", "Редактор", "编辑器");
-    out property <string> working-copy: pick("Working copy", "Копія запису", "副本编辑");
-
-    // Empty states
-    out property <string> empty-no-match-title: pick("No results", "Нічого не знайдено", "未找到匹配项");
-    out property <string> empty-no-match-desc: pick(
-        "Try another search or reset the filters.",
-        "Спробуйте інший запит або скиньте фільтри.",
-        "请尝试其他关键词或重置筛选条件。"
-    );
-    out property <string> empty-pinned-title: pick("No pinned items", "Немає закріплених записів", "暂无已固定项");
-    out property <string> empty-pinned-desc: pick(
-        "Press Ctrl+P on a clipboard item to keep it here.",
-        "Натисніть Ctrl+P на записі в буфері, щоб зберегти його тут.",
-        "在剪贴板条目上按 Ctrl+P 即可固定到此处。"
-    );
-    out property <string> empty-pinned-action: pick("Go to clipboard", "До буфера", "前往剪贴板");
-    out property <string> empty-history-title: pick("Your clipboard is empty", "Буфер порожній", "剪贴板为空");
-    out property <string> empty-history-desc: pick(
-        "Copied text, links and images will appear here.",
-        "Скопійовані тексти, посилання й зображення з’являться тут.",
-        "复制的文本、链接和图片将显示在这里。"
-    );
-
-    // Confirm dialog
-    out property <string> confirm-clear-title: pick("Clear unpinned items?", "Очистити незакріплене?", "清空未固定项？");
+    // Passing the language explicitly keeps these bindings reactive even when the count is unchanged.
+    pure callback format-confirm(int, int) -> string;
+    pure callback format-limit(int, int) -> string;
+    pure callback format-retention(int, int) -> string;
 
     public pure function confirm-clear-desc(count: int) -> string {
-        if root.lang == "uk" {
-            return "Записів для видалення: " + count + ". Закріплені записи залишаться.";
-        }
-        if root.lang == "zh" {
-            return "将移除 " + count + " 条记录，已固定项将保留。";
-        }
-        return count + " items will be removed. Pinned items will stay.";
+        return root.format-confirm(root.language-index, count);
     }
 
-    // Settings headers & labels
-    out property <string> sec-general: pick("General", "Загальні", "常规");
-    out property <string> sec-appearance: pick("Appearance", "Вигляд", "外观");
-    out property <string> sec-privacy: pick("History & privacy", "Історія та приватність", "历史与隐私");
-
-    out property <string> set-hotkey: pick("Shortcut", "Гаряча клавіша", "快捷键");
-    out property <string> set-position: pick("Position", "Розташування", "弹出位置");
-    out property <string> set-language: pick("Language", "Мова", "语言");
-    out property <string> set-startup: pick("Start with Windows", "Запускати разом із Windows", "开机自动启动");
-    out property <string> set-disable-win-clip: pick("Disable built-in Windows Win+V", "Вимкнути вбудований Windows Win+V", "禁用 Windows 内置 Win+V");
-    out property <string> set-disable-win-clip-sub: pick("Saves up to hundreds of MB of RAM", "Економить до сотень МБ RAM", "可节省高达数百 MB 内存");
-    out property <string> set-replace-win-emoji: pick("Replace Windows Win+. & Win+;", "Перехоплювати Win+. та Win+;", "接管系统 Win+. 和 Win+;");
-    out property <string> set-replace-win-emoji-sub: pick(
-        "SparkClip emoji (turn off if you need Windows GIFs)",
-        "Емодзі SparkClip (вимкніть, якщо потрібні GIF)",
-        "使用 SparkClip 表情（如需系统 GIF 请关闭）"
-    );
-    out property <string> set-elevated-mode: pick("Work in Administrator windows", "Працювати у вікнах Адміністратора", "在管理员窗口中生效");
-    out property <string> set-elevated-mode-sub: pick(
-        "Intercept Win+V over Admin apps (Task Manager, etc.)",
-        "Перехоплювати Win+V над Argus, Task Manager (UAC)",
-        "在任务管理器等管理员窗口上拦截 Win+V（UAC）"
-    );
-    out property <string> admin-tip-text: pick(
-        "Need Win+V over Admin windows? Enable it in Settings",
-        "Win+V поверх вікон Адміністратора — увімкніть у Налаштуваннях",
-        "需要在管理员窗口使用 Win+V？可在设置中开启"
-    );
-
-    out property <string> set-theme: pick("Theme", "Тема", "主题");
-    out property <string> theme-system: pick("System", "Системна", "跟随系统");
-    out property <string> theme-dark: pick("Dark", "Темна", "深色");
-    out property <string> theme-light: pick("Light", "Світла", "浅色");
-
-    out property <string> set-material: pick("Material", "Матеріал", "材质");
-    out property <string> set-accent: pick("Accent", "Акцент", "强调色");
-    out property <string> accent-auto: pick("Auto", "Авто", "自动");
-
-    out property <string> set-limit: pick("History limit", "Ліміт історії", "历史条数上限");
-    out property <string> set-retention: pick("Auto-clear", "Автоочищення", "自动清除");
-    out property <string> set-passwords: pick("Ignore passwords automatically", "Ігнорувати паролі автоматично", "自动忽略密码");
-    out property <string> set-excluded: pick("Excluded apps", "Винятки для програм", "排除的应用");
-    out property <string> set-database: pick("Database", "База даних", "数据库");
-
     public pure function limit-items(count: int) -> string {
-        if count == 0 {
-            return pick("Unlimited", "Без ліміту", "无限制");
-        }
-        if root.lang == "uk" { return count + " записів"; }
-        if root.lang == "zh" { return count + " 条"; }
-        return count + " items";
+        return root.format-limit(root.language-index, count);
     }
 
     public pure function retention-days(days: int) -> string {
-        if days == 0 {
-            return pick("Never", "Ніколи", "从不");
-        }
-        if days == 1 {
-            return pick("1 day", "1 день", "1 天");
-        }
-        if root.lang == "uk" { return days + " днів"; }
-        if root.lang == "zh" { return days + " 天"; }
-        return days + " days";
+        return root.format-retention(root.language-index, days);
     }
 
-    out property <string> pos-cursor: pick("At pointer", "Біля курсора", "跟随鼠标");
-    out property <string> pos-caret: pick("At caret", "Біля каретки", "跟随光标");
-    out property <string> pos-center: pick("Center", "По центру", "屏幕居中");
-    out property <string> pos-corner: pick("Bottom right", "Знизу справа", "右下角");
-
-    out property <string> excluded-hint: pick(
-        "Do not keep items copied from these apps.",
-        "Не зберігати записи, скопійовані з цих програм.",
-        "不记录从以下应用中复制的内容。"
-    );
-    out property <string> add: pick("Add", "Додати", "添加");
-    out property <string> version-hint-tail: pick(
-        " · Native Rust + Slint · 0% idle CPU",
-        " · Нативний Rust + Slint · 0% CPU у фоні",
-        " · 原生 Rust + Slint · 后台 0% CPU 占用"
-    );
-
-    // Shortcuts cheat sheet (14 entries)
-    out property <string> shortcut-open: pick("Open clipboard / emoji", "Відкрити буфер / емодзі", "打开剪贴板 / 表情");
-    out property <string> shortcut-switch-section: pick("Switch section", "Змінити розділ", "切换标签页");
-    out property <string> shortcut-select: pick("Select item", "Вибрати запис", "选择条目");
-    out property <string> shortcut-paste: pick("Paste", "Вставити", "粘贴");
-    out property <string> shortcut-paste-plain: pick("Paste as plain text", "Вставити як текст", "粘贴为纯文本");
-    out property <string> shortcut-quick-paste: pick("Quick paste", "Швидка вставка", "快速粘贴");
-    out property <string> shortcut-preview: pick("Quick preview", "Швидкий перегляд", "快速预览");
-    out property <string> shortcut-pin: pick("Pin / unpin", "Закріпити / відкріпити", "固定 / 取消固定");
-    out property <string> shortcut-delete: pick("Delete item", "Видалити запис", "删除条目");
-    out property <string> shortcut-copy: pick("Copy", "Копіювати", "复制");
-    out property <string> shortcut-filter: pick("Filter by type", "Фільтр за типом", "按类型筛选");
-    out property <string> shortcut-menu: pick("Menu / item actions", "Меню / дії із записом", "菜单 / 条目操作");
-    out property <string> shortcut-settings: pick("Settings", "Налаштування", "设置");
-    out property <string> shortcut-clear-or-exit: pick("Clear search or exit", "Очистити запит або вийти", "清除搜索或关闭");
-
-    // OCR, Save PNG & Text Transforms
-    out property <string> extract-text: pick("Extract text", "Витягти текст", "提取文字");
-    out property <string> recognizing: pick("Recognizing…", "Розпізнавання…", "识别中…");
-    out property <string> save-png: pick("Save PNG", "Зберегти PNG", "保存 PNG");
-    out property <string> open-in-browser: pick("Open in browser", "Відкрити в браузері", "在浏览器中打开");
-    out property <string> transform-trim: pick("Trim", "Очистити", "去除空白");
-
-    // Updates
-    out property <string> sec-updates: pick("Updates", "Оновлення", "更新");
-    out property <string> whats-new: pick("What's new", "Що нового", "更新内容");
-    out property <string> update-available-lbl: pick("Update available", "Доступне оновлення", "发现新版本");
-    out property <string> update-now: pick("Update now", "Оновити зараз", "立即更新");
-    out property <string> downloading-update: pick("Downloading & verifying…", "Завантаження та перевірка…", "正在下载并校验…");
-    out property <string> skip-version: pick("Skip this version", "Пропустити версію", "跳过此版本");
-    out property <string> check-updates-auto: pick("Check for updates automatically", "Перевіряти оновлення автоматично", "自动检查更新");
-    out property <string> version-label: pick("Version", "Версія", "版本");
-    out property <string> check-now: pick("Check now", "Перевірити", "立即检查");
-    out property <string> checking-updates: pick("Checking…", "Перевірка…", "检查中…");
-    out property <string> open-github: pick("Open on GitHub", "Відкрити на GitHub", "在 GitHub 上打开");
-
-    // Feedback & Diagnostics
-    out property <string> report-bug: pick("Report a bug", "Повідомити про проблему", "报告问题");
-    out property <string> report-bug-sub: pick("Prefilled GitHub form · no telemetry", "Форма на GitHub · без телеметрії", "预填 GitHub 表单 · 零遥测");
-    out property <string> report-bug-crash-sub: pick("Crash log found · prefilled in report", "Знайдено crash.log · додасться у звіт", "检测到 crash.log · 将自动附带到报告");
-    out property <string> report-bug-btn: pick("Report", "Повідомити", "报告");
+    in property <string> tab-history;
+    in property <string> tab-pinned;
+    in property <string> tab-emoji;
+    in property <string> tab-symbols;
+    in property <string> search-history;
+    in property <string> search-pinned;
+    in property <string> search-emoji;
+    in property <string> search-symbols;
+    in property <string> type-all;
+    in property <string> type-text;
+    in property <string> type-image;
+    in property <string> type-code;
+    in property <string> type-url;
+    in property <string> type-color;
+    in property <string> type-file;
+    in property <string> recording-paused;
+    in property <string> safe-mode-paused;
+    in property <string> resume;
+    in property <string> safe-mode-confirm;
+    in property <string> pause-recording;
+    in property <string> resume-recording;
+    in property <string> select;
+    in property <string> paste;
+    in property <string> as-text;
+    in property <string> preview;
+    in property <string> copy;
+    in property <string> copy-path;
+    in property <string> pin;
+    in property <string> unpin;
+    in property <string> delete;
+    in property <string> undo;
+    in property <string> cancel;
+    in property <string> clear;
+    in property <string> clear-unpinned-ellipsis;
+    in property <string> clear-ellipsis;
+    in property <string> close;
+    in property <string> clear-search;
+    in property <string> shortcuts;
+    in property <string> settings;
+    in property <string> quick-preview;
+    in property <string> editor;
+    in property <string> working-copy;
+    in property <string> empty-no-match-title;
+    in property <string> empty-no-match-desc;
+    in property <string> empty-pinned-title;
+    in property <string> empty-pinned-desc;
+    in property <string> empty-pinned-action;
+    in property <string> empty-history-title;
+    in property <string> empty-history-desc;
+    in property <string> confirm-clear-title;
+    in property <string> sec-general;
+    in property <string> sec-appearance;
+    in property <string> sec-privacy;
+    in property <string> set-hotkey;
+    in property <string> set-position;
+    in property <string> set-language;
+    in property <string> set-startup;
+    in property <string> set-disable-win-clip;
+    in property <string> set-disable-win-clip-sub;
+    in property <string> set-replace-win-emoji;
+    in property <string> set-replace-win-emoji-sub;
+    in property <string> set-elevated-mode;
+    in property <string> set-elevated-mode-sub;
+    in property <string> admin-tip-text;
+    in property <string> set-theme;
+    in property <string> theme-system;
+    in property <string> theme-dark;
+    in property <string> theme-light;
+    in property <string> set-material;
+    in property <string> set-accent;
+    in property <string> accent-auto;
+    in property <string> set-limit;
+    in property <string> set-retention;
+    in property <string> set-passwords;
+    in property <string> set-excluded;
+    in property <string> set-database;
+    in property <string> pos-cursor;
+    in property <string> pos-caret;
+    in property <string> pos-center;
+    in property <string> pos-corner;
+    in property <string> excluded-hint;
+    in property <string> add;
+    in property <string> version-hint-tail;
+    in property <string> shortcut-open;
+    in property <string> shortcut-switch-section;
+    in property <string> shortcut-select;
+    in property <string> shortcut-paste;
+    in property <string> shortcut-paste-plain;
+    in property <string> shortcut-quick-paste;
+    in property <string> shortcut-preview;
+    in property <string> shortcut-pin;
+    in property <string> shortcut-delete;
+    in property <string> shortcut-copy;
+    in property <string> shortcut-filter;
+    in property <string> shortcut-menu;
+    in property <string> shortcut-settings;
+    in property <string> shortcut-clear-or-exit;
+    in property <string> extract-text;
+    in property <string> recognizing;
+    in property <string> save-png;
+    in property <string> open-in-browser;
+    in property <string> transform-trim;
+    in property <string> sec-updates;
+    in property <string> whats-new;
+    in property <string> update-available-lbl;
+    in property <string> update-now;
+    in property <string> downloading-update;
+    in property <string> skip-version;
+    in property <string> check-updates-auto;
+    in property <string> version-label;
+    in property <string> check-now;
+    in property <string> checking-updates;
+    in property <string> open-github;
+    in property <string> report-bug;
+    in property <string> report-bug-sub;
+    in property <string> report-bug-crash-sub;
+    in property <string> report-bug-btn;
+    in property <string> image-fit;
+    in property <string> transform-upper;
+    in property <string> transform-lower;
+    in property <string> transform-json;
+    in property <string> material-mica;
+    in property <string> material-acrylic;
+    in property <string> material-solid;
+    in property <string> excluded-example;
 }

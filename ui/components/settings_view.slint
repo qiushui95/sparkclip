@@ -110,10 +110,166 @@ component CycleChip inherits Rectangle {
     }
 }
 
-export component SettingsView inherits VerticalLayout {
+component LanguagePicker inherits Rectangle {
+    in property <bool> focused;
+    callback take-focus();
+    in-out property <bool> expanded;
+    in-out property <length> scroll-y;
+    in property <length> viewport-height;
+    callback choose(string);
+
+    property <int> cursor;
+    property <length> saved-scroll;
+    property <length> row-height: 36px;
+
+    function highlight(index: int) {
+        root.cursor = clamp(index, 0, I18n.languages.length - 1);
+        let top = root.y + trigger.height + root.cursor * root.row-height;
+        let bottom = top + root.row-height + 8px;
+        root.scroll-y = clamp(root.scroll-y, -top, root.viewport-height - bottom);
+    }
+
+    function toggle() {
+        if root.expanded {
+            root.expanded = false;
+        } else {
+            root.saved-scroll = root.scroll-y;
+            root.expanded = true;
+            root.highlight(I18n.language-index);
+        }
+    }
+
+    changed expanded => {
+        if !root.expanded { root.scroll-y = root.saved-scroll; }
+    }
+
+    function select(index: int) {
+        root.expanded = false;
+        if index != I18n.language-index { root.choose(I18n.languages[index].code); }
+    }
+
+    public function handle-key(key: string) -> EventResult {
+        if key == Key.Return || key == " " {
+            if root.expanded { root.select(root.cursor); }
+            else { root.toggle(); }
+        } else if key == Key.DownArrow || key == Key.UpArrow {
+            if !root.expanded { root.toggle(); }
+            else { root.highlight(root.cursor + (key == Key.DownArrow ? 1 : -1)); }
+        } else if root.expanded && key == Key.Home {
+            root.highlight(0);
+        } else if root.expanded && key == Key.End {
+            root.highlight(I18n.languages.length - 1);
+        } else {
+            return reject;
+        }
+        return accept;
+    }
+
+    VerticalLayout {
+        trigger := SettingRow {
+            label: I18n.set-language;
+            Rectangle {
+                width: 200px;
+                height: Theme.hit-size;
+                y: (parent.height - self.height) / 2;
+                border-radius: Theme.radius-control;
+                border-width: Theme.hairline;
+                border-color: root.focused || root.expanded ? Theme.accent : Theme.border;
+                background: button.pressed ? Theme.pressed : button.has-hover ? Theme.hover : Theme.control;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    Text {
+                        text: I18n.languages[I18n.language-index].name;
+                        horizontal-stretch: 1;
+                        font-family: Theme.ui-font;
+                        font-size: 13px;
+                        color: Theme.primary;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    Image {
+                        source: @image-url("../../assets/icons/down.svg");
+                        width: 13px;
+                        height: 13px;
+                        y: (parent.height - self.height) / 2;
+                        transform-rotation: root.expanded ? 180deg : 0deg;
+                        colorize: Theme.secondary;
+                    }
+                }
+                button := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.take-focus();
+                        root.toggle();
+                    }
+                }
+            }
+        }
+
+        if root.expanded: Rectangle {
+            height: I18n.languages.length * root.row-height + 8px;
+            border-radius: Theme.radius-row;
+            border-width: Theme.hairline;
+            border-color: Theme.border;
+            background: Theme.surface-inset;
+            for language[index] in I18n.languages: Rectangle {
+                property <bool> selected: index == I18n.language-index;
+                x: 4px;
+                y: 4px + index * root.row-height;
+                width: parent.width - 8px;
+                height: root.row-height;
+                border-radius: Theme.radius-control;
+                border-width: index == root.cursor ? Theme.hairline : 0px;
+                border-color: Theme.accent;
+                background: row.pressed ? Theme.pressed : row.has-hover ? Theme.hover
+                    : self.selected ? Theme.selected : transparent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    Image {
+                        source: @image-url("../../assets/icons/check.svg");
+                        width: Theme.icon-small;
+                        height: Theme.icon-small;
+                        y: (parent.height - self.height) / 2;
+                        opacity: index == I18n.language-index ? 1 : 0;
+                        colorize: Theme.accent;
+                    }
+                    Text {
+                        text: language.name;
+                        horizontal-stretch: 1;
+                        font-family: Theme.language-font(index);
+                        font-size: Theme.control-text;
+                        color: Theme.primary;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: language.code;
+                        max-width: 100px;
+                        font-family: Theme.mono-font;
+                        font-size: Theme.caption;
+                        color: Theme.muted;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+                row := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.select(index); }
+                }
+            }
+        }
+    }
+}
+
+export component SettingsView inherits FocusScope {
     in property <string> pref-hotkey: "Win+V";
     in property <string> pref-position: "cursor";
-    in property <string> pref-lang: "uk";
+    in-out property <bool> language-picker-open;
     in property <bool> pref-startup: false;
     in property <bool> pref-disable-win-clip: false;
     in property <bool> pref-replace-win-emoji: true;
@@ -156,15 +312,23 @@ export component SettingsView inherits VerticalLayout {
     callback report-bug();
     callback open-crash-log();
 
-    spacing: 0px;
+    // The picker and its button can both be clipped as a long list opens or
+    // collapses. Own its focus outside the scrolling content so keys keep working.
+    focus-on-click: false;
+    key-pressed(ev) => {
+        if root.has-focus { return language-picker.handle-key(ev.text); }
+        return reject;
+    }
 
-    SubHeader {
+    header := SubHeader {
+        y: 0;
         title: I18n.settings;
         back => { root.back(); }
     }
 
-    SmoothScroll {
-        vertical-stretch: 1;
+    settings-scroll := SmoothScroll {
+        y: header.height;
+        height: parent.height - self.y;
 
         VerticalLayout {
             padding-left: 20px;
@@ -209,35 +373,13 @@ export component SettingsView inherits VerticalLayout {
                 }
             }
 
-            SettingRow {
-                label: I18n.set-language;
-                Rectangle {
-                    y: (parent.height - self.height) / 2;
-                    height: 30px;
-                    border-radius: 7px;
-                    border-width: Theme.hairline;
-                    border-color: Theme.border;
-                    background: Theme.surface-inset;
-                    HorizontalLayout {
-                        padding: 2px;
-                        spacing: 2px;
-                        SegmentButton {
-                            label: "Українська";
-                            active: pref-lang == "uk";
-                            clicked => { root.set-lang("uk"); }
-                        }
-                        SegmentButton {
-                            label: "English";
-                            active: pref-lang == "en";
-                            clicked => { root.set-lang("en"); }
-                        }
-                        SegmentButton {
-                            label: "中文";
-                            active: pref-lang == "zh";
-                            clicked => { root.set-lang("zh"); }
-                        }
-                    }
-                }
+            language-picker := LanguagePicker {
+                focused: root.has-focus;
+                take-focus => { root.focus(); }
+                expanded <=> root.language-picker-open;
+                scroll-y <=> settings-scroll.scroll-y;
+                viewport-height: settings-scroll.visible-height;
+                choose(code) => { root.set-lang(code); }
             }
 
             SettingRow {
@@ -339,17 +481,17 @@ export component SettingsView inherits VerticalLayout {
                         padding: 2px;
                         spacing: 2px;
                         SegmentButton {
-                            label: "Mica";
+                            label: I18n.material-mica;
                             active: pref-material == "mica";
                             clicked => { root.set-material("mica"); }
                         }
                         SegmentButton {
-                            label: "Acrylic";
+                            label: I18n.material-acrylic;
                             active: pref-material == "acrylic";
                             clicked => { root.set-material("acrylic"); }
                         }
                         SegmentButton {
-                            label: "Solid";
+                            label: I18n.material-solid;
                             active: pref-material == "solid";
                             clicked => { root.set-material("solid"); }
                         }
@@ -648,8 +790,8 @@ export component ExcludedAppsView inherits VerticalLayout {
 
                     if root.draft == "": Text {
                         x: 10px;
-                        text: "example.exe";
-                        font-family: Theme.mono-font;
+                        text: I18n.excluded-example;
+                        font-family: Theme.ui-font;
                         font-size: 13px;
                         color: Theme.muted;
                         vertical-alignment: center;

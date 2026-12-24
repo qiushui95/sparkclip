@@ -153,7 +153,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ---
 
 ## 5. Unicode-3.0 Rust Crates
-- Crates: `fixed_decimal 0.7.3`, `icu_collections 2.4.0`, `icu_decimal 2.4.0`, `icu_decimal_data 2.4.0`, `icu_locale_core 2.4.0`, `icu_locale_fallback 2.4.0`, `icu_locale_fallback_data 2.4.0`, `icu_normalizer 2.4.0`, `icu_normalizer_data 2.4.0`, `icu_properties 2.4.0`, `icu_properties_data 2.4.0`, `icu_provider 2.4.0`, `icu_segmenter 2.4.0`, `icu_segmenter_data 2.4.0`, `litemap 0.8.3`, `potential_utf 0.1.6`, `tinystr 0.8.5`, `writeable 0.6.4`, `yoke 0.8.4`, `zerofrom 0.1.8`, `zerotrie 0.2.5`, `zerovec 0.11.9`
+- Crates: `fixed_decimal 0.7.3`, `icu_collections 2.4.0`, `icu_decimal 2.4.0`, `icu_decimal_data 2.4.0`, `icu_locale_core 2.4.0`, `icu_locale_fallback 2.4.0`, `icu_locale_fallback_data 2.4.0`, `icu_normalizer 2.4.0`, `icu_normalizer_data 2.4.0`, `icu_plurals 2.4.0`, `icu_plurals_data 2.4.0`, `icu_properties 2.4.0`, `icu_properties_data 2.4.0`, `icu_provider 2.4.0`, `icu_segmenter 2.4.0`, `icu_segmenter_data 2.4.0`, `litemap 0.8.3`, `potential_utf 0.1.6`, `tinystr 0.8.5`, `writeable 0.6.4`, `yoke 0.8.4`, `zerofrom 0.1.8`, `zerotrie 0.2.5`, `zerovec 0.11.9`
 
 ```text
 UNICODE LICENSE V3
@@ -583,6 +583,8 @@ Apache License
 | `icu_locale_fallback_data` | `2.4.0` | `Unicode-3.0` |
 | `icu_normalizer` | `2.4.0` | `Unicode-3.0` |
 | `icu_normalizer_data` | `2.4.0` | `Unicode-3.0` |
+| `icu_plurals` | `2.4.0` | `Unicode-3.0` |
+| `icu_plurals_data` | `2.4.0` | `Unicode-3.0` |
 | `icu_properties` | `2.4.0` | `Unicode-3.0` |
 | `icu_properties_data` | `2.4.0` | `Unicode-3.0` |
 | `icu_provider` | `2.4.0` | `Unicode-3.0` |

@@ -1,3 +1,5 @@
+import { I18n } from "i18n.slint";
+
 // Logical px. The host resolves Windows theme, contrast-safe accent and motion preferences.
 export global Theme {
     in property <bool> dark: true;
@@ -34,7 +36,13 @@ export global Theme {
     out property <color> code-call: dark ? #98cefa : #155c93;
     out property <color> code-string: dark ? #b0ddbf : #216541;
 
-    out property <string> ui-font: "Segoe UI Variable Text";
+    public pure function language-font(index: int) -> string {
+        if index >= 0 && I18n.languages[index].font != "" {
+            return I18n.languages[index].font;
+        }
+        return "Segoe UI Variable Text";
+    }
+    out property <string> ui-font: language-font(I18n.language-index);
     out property <string> mono-font: "Cascadia Code";
     out property <string> emoji-font: "Segoe UI Emoji";
     out property <int> regular: 400;

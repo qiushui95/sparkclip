@@ -98,6 +98,20 @@ Download `sparkclip.exe` from [**GitHub Releases**](https://github.com/rostikowb
 
 ---
 
+## Contribute a translation
+
+Copy [`locales/en.toml`](locales/en.toml) to `locales/<language-tag>.toml` (for example, `fr.toml` or `pt-BR.toml`). Set `name` to the language's **native name** and translate the values, not the keys. The next build includes the language in **Settings → Language** and in Windows language detection. No Rust or Slint edits, registration list, or extra files next to the EXE are needed.
+
+- If Windows font fallback misses characters, set `font` next to `name` to a Windows font family (see `zh.toml`). This also applies to the native name in the language picker.
+- Keep placeholders such as `{count}`, `{file}`, and `{error}`. You can reorder them.
+- In `[counts]`, include `other` and the forms your language needs (`zero`, `one`, `two`, `few`, `many`). SparkClip selects the Unicode CLDR cardinal form for each number. Use only `other` when all forms are identical.
+- Translate `[groups]` and `[glyphs]` for the picker. `[aliases]` is optional: add space-separated search terms under a glyph key or `screenshot`. Search covers all bundled languages at once.
+- Run `cargo test --locked --test locales` before submitting. Missing entries use English while you work, but CI lists gaps and rejects incomplete catalogs.
+
+The app remembers an explicit language choice. On first launch it tries the Windows UI language, then less specific language tags, then English. The separate Inno Setup wizard uses its own `.isl` files.
+
+---
+
 ## Build from Source
 
 Requires **Rust 1.95+** on Windows 11 (x64):

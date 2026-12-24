@@ -1,11 +1,12 @@
 use crate::app::format::{
     format_clip_meta, format_file_title, format_size, format_summary_meta, format_summary_title,
-    quantity, summary_row_height,
+    summary_row_height,
 };
 use crate::app::runtime_policy::RuntimePolicy;
-use crate::app::workers::{PasteErrorMailbox, PasteFeedback};
-use crate::config::{AccentMode, Config, Language, ThemeMode};
+use crate::app::workers::{PasteErrorMailbox, PasteFeedback, PasteMessage};
+use crate::config::{AccentMode, Config, ThemeMode};
 use crate::diagnostics;
+use crate::i18n::Language;
 use crate::search::catalog::{find_glyph, GlyphGroup, GlyphItem, EMOJI_GROUPS, SYMBOL_GROUPS};
 use crate::search::fuzzy::{match_score, normalize};
 use crate::storage::classifier::{parse_css_color, ClipKind};
@@ -31,7 +32,7 @@ use crate::win32::window::{
     apply_dwm_appearance, configure_popup_window, hide_popup, position_and_show_popup,
 };
 use crate::{
-    AppWindow, CategoryTabData, ClipRowData, GlyphCellData, GlyphRowData, I18n, PreviewData, Theme,
+    AppWindow, CategoryTabData, ClipRowData, GlyphCellData, GlyphRowData, PreviewData, Theme,
 };
 
 use slint::{Color, ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -228,7 +229,7 @@ pub struct Controller {
     pub preview_item: Option<ClipRecord>,
 
     pub pending_undo: Option<ClipRecord>,
-    pub pending_paste_error: Option<(u64, u32, String, bool, Instant)>,
+    pub pending_paste_error: Option<(PasteFeedback, Instant)>,
     pub thumb_cache: LruThumbCache,
     pub latest_release: Option<ReleaseInfo>,
     pub draft_limit: Option<usize>,
@@ -342,14 +343,6 @@ impl Controller {
         }
     }
 
-    pub fn t<'a>(&self, uk: &'a str, en: &'a str, zh: &'a str) -> &'a str {
-        match self.config.lang {
-            Language::Uk => uk,
-            Language::En => en,
-            Language::Zh => zh,
-        }
-    }
-
     pub fn is_picker(&self) -> bool {
         self.section == "emoji" || self.section == "symbols"
     }
@@ -398,7 +391,7 @@ impl Controller {
             Color::from_rgb_u8(0xff, 0xff, 0xff)
         });
 
-        app.global::<I18n>().set_lang(self.config.lang.as_str().into());
+        crate::i18n::apply(app, self.config.lang);
         app.set_material(self.config.material.as_str().into());
 
         if self.hwnd != 0 {
@@ -435,13 +428,7 @@ impl Controller {
         }
         if candidate.save_explicit().is_err() {
             self.sync_settings_props_light(app);
-            let msg = self
-                .t(
-                    "Не вдалося зберегти налаштування",
-                    "Failed to save settings",
-                    "保存设置失败",
-                )
-                .to_string();
+            let msg = self.config.lang.text().settings_save_failed;
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             return false;
         }
@@ -464,7 +451,7 @@ impl Controller {
         ctrl_rc: &Rc<RefCell<Controller>>,
         mutate: impl FnOnce(&mut Config),
         apply_os: impl FnOnce() -> bool,
-        os_err: (&str, &str, &str),
+        os_err: fn(&crate::i18n::Text) -> &'static str,
     ) -> bool {
         let mut prev = self.config.clone();
         let mut next = prev.clone();
@@ -489,14 +476,9 @@ impl Controller {
             Err(os_failed) => {
                 self.sync_settings_props_light(app);
                 let msg = if os_failed {
-                    self.t(os_err.0, os_err.1, os_err.2).to_string()
+                    os_err(self.config.lang.text())
                 } else {
-                    self.t(
-                        "Не вдалося зберегти налаштування",
-                        "Failed to save settings",
-                        "保存设置失败",
-                    )
-                    .to_string()
+                    self.config.lang.text().settings_save_failed
                 };
                 self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
                 false
@@ -515,7 +497,6 @@ impl Controller {
     fn sync_settings_props_inner(&self, app: &AppWindow, include_disk_size: bool) {
         app.set_pref_hotkey(self.config.hotkey.clone().into());
         app.set_pref_position(self.config.position.as_str().into());
-        app.set_pref_lang(self.config.lang.as_str().into());
         app.set_pref_startup(self.config.startup);
         app.set_pref_elevated_mode(self.config.elevated_mode);
         app.set_pref_disable_win_clip(self.config.disable_win_clipboard);
@@ -533,7 +514,12 @@ impl Controller {
         if let Some(ref rel) = self.latest_release {
             app.set_update_available(true);
             app.set_latest_version(rel.version.clone().into());
-            app.set_update_changelog(rel.changelog.clone().into());
+            let notes = if rel.changelog.is_empty() {
+                self.config.lang.text().update_default_notes
+            } else {
+                &rel.changelog
+            };
+            app.set_update_changelog(notes.into());
         } else {
             app.set_update_available(false);
             app.set_latest_version(SharedString::default());
@@ -554,14 +540,7 @@ impl Controller {
         if include_disk_size {
             let bytes = self.db.lock().map(|d| d.storage_bytes()).unwrap_or(0);
             let size_str = format_size(bytes, self.config.lang);
-            let count_str = quantity(
-                self.all_records.len(),
-                "запис",
-                "записи",
-                "записів",
-                "item",
-                self.config.lang,
-            );
+            let count_str = self.config.lang.counts().items.format(self.all_records.len());
             app.set_db_summary(format!("{size_str} · {count_str}").into());
         }
     }
@@ -604,13 +583,7 @@ impl Controller {
         if candidate.save_explicit().is_err() {
             self.sync_settings_props_light(app);
             if let Some(rc) = ctrl_rc {
-                let msg = self
-                    .t(
-                        "Не вдалося зберегти налаштування",
-                        "Failed to save settings",
-                        "保存设置失败",
-                    )
-                    .to_string();
+                let msg = self.config.lang.text().settings_save_failed;
                 self.show_notice(app, msg, true, false, app.as_weak(), rc);
             }
             return;
@@ -653,13 +626,7 @@ impl Controller {
         self.paused = is_recording_paused();
         app.set_paused(self.paused);
         app.set_safe_mode(Config::is_safe_mode());
-        let msg = self
-            .t(
-                "Перевірте налаштування та натисніть «Підтвердити» у банері",
-                "Review settings and click Confirm in the banner",
-                "请检查设置并点击顶部横幅中的“确认”",
-            )
-            .to_string();
+        let msg = self.config.lang.text().safe_mode_review;
         self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
     }
 
@@ -684,11 +651,9 @@ impl Controller {
         app.set_paused(next);
         if self.is_picker() || !self.paused || prev == next {
             let msg = if self.paused {
-                self.t("Запис на паузі", "Recording paused", "已暂停记录")
-                    .to_string()
+                self.config.lang.text().recording_paused
             } else {
-                self.t("Запис відновлено", "Recording resumed", "已恢复记录")
-                    .to_string()
+                self.config.lang.text().recording_resumed
             };
             self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
         }
@@ -713,13 +678,7 @@ impl Controller {
             candidate.retention_days = d;
         }
         if candidate.confirm_safe_mode().is_err() {
-            let msg = self
-                .t(
-                    "Не вдалося зберегти налаштування",
-                    "Failed to save settings",
-                    "保存设置失败",
-                )
-                .to_string();
+            let msg = self.config.lang.text().settings_save_failed;
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             return;
         }
@@ -756,13 +715,7 @@ impl Controller {
         } else {
             self.sync_settings_props_light(app);
         }
-        let msg = self
-            .t(
-                "Налаштування підтверджено · запис відновлено",
-                "Settings confirmed · recording resumed",
-                "设置已确认 · 已恢复记录",
-            )
-            .to_string();
+        let msg = self.config.lang.text().settings_confirmed;
         self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
     }
 
@@ -790,12 +743,11 @@ impl Controller {
         app.set_list_scroll_y(0.0);
         self.render_current_section(app);
         self.sync_settings_props(app);
-        let msg = match self.config.lang {
-            Language::Uk => format!("Видалено записів: {removed}"),
-            Language::En => format!("Items removed: {removed}"),
-            Language::Zh => format!("已移除 {removed} 条记录"),
-        };
-        self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
+        let msg = crate::i18n::format(
+            self.config.lang.text().items_removed,
+            &[("count", &removed)],
+        );
+        self.show_notice(app, &msg, false, false, app.as_weak(), ctrl_rc);
         app.invoke_focus_search();
     }
 
@@ -836,13 +788,13 @@ impl Controller {
         if self.is_picker() {
             self.render_picker(app, &q, lang);
         } else {
-            self.render_clips(app, &q, &filter, lang);
+            self.render_clips(app, &q, &filter);
         }
 
         self.sync_settings_props_light(app);
     }
 
-    fn render_clips(&mut self, app: &AppWindow, q: &str, filter: &str, _lang: Language) {
+    fn render_clips(&mut self, app: &AppWindow, q: &str, filter: &str) {
         let only_pinned = self.section == "pinned";
         let deep_hits = if !q.is_empty() && filter != "image" && filter != "color" {
             self.db
@@ -867,7 +819,8 @@ impl Controller {
                 }
                 let hay = match r.kind {
                     ClipKind::Image => format!(
-                        "скриншот скріншот screenshot знімок екрана {} {}x{}",
+                        "{} {} {}x{}",
+                        crate::i18n::IMAGE_TERMS,
                         r.source_app, r.image_width, r.image_height
                     ),
                     _ => format!(
@@ -1050,11 +1003,7 @@ impl Controller {
             if !recent_items.is_empty() {
                 built_groups.push((
                     "clock",
-                    match lang {
-                        Language::Uk => "Недавні".into(),
-                        Language::En => "Recent".into(),
-                        Language::Zh => "最近使用".into(),
-                    },
+                    lang.text().picker_recent.into(),
                     recent_items,
                 ));
             }
@@ -1070,7 +1019,7 @@ impl Controller {
                 let hits: Vec<&'static GlyphItem> = grp
                     .items
                     .iter()
-                    .filter(|it| it.matches(q, grp.uk, grp.en, grp.zh))
+                    .filter(|it| it.matches(q, grp))
                     .collect();
                 if !hits.is_empty() {
                     built_groups.push((grp.icon, grp.title(lang).to_string(), hits));
@@ -1189,7 +1138,7 @@ impl Controller {
     pub fn show_notice(
         &mut self,
         app: &AppWindow,
-        text: String,
+        text: &str,
         is_error: bool,
         has_undo: bool,
         weak: slint::Weak<AppWindow>,
@@ -1278,12 +1227,13 @@ impl Controller {
         }
 
         self.render_current_section(app);
-        if let Some((fb_seq, fb_clip_seq, msg, is_error, at)) = self.pending_paste_error.take()
-            && fb_seq == self.paste_seq.load(Ordering::SeqCst)
-            && fb_clip_seq == current_clipboard_seq()
+        if let Some((fb, at)) = self.pending_paste_error.take()
+            && fb.paste_seq == self.paste_seq.load(Ordering::SeqCst)
+            && fb.expected_clip_seq == current_clipboard_seq()
             && at.elapsed() < Duration::from_secs(30)
         {
-            self.show_notice(app, msg, is_error, false, app.as_weak(), ctrl_rc);
+            let msg = fb.message.text(self.config.lang);
+            self.show_notice(app, msg, fb.message.is_error(), false, app.as_weak(), ctrl_rc);
         }
         position_and_show_popup(
             self.hwnd,
@@ -1377,10 +1327,7 @@ impl Controller {
                     PasteFeedback {
                         paste_seq: my_paste_seq,
                         expected_clip_seq: written_seq,
-                        is_error: false,
-                        uk: "Скопійовано в буфер (натисніть Ctrl+V)".to_string(),
-                        en: "Copied to clipboard (press Ctrl+V to paste)".to_string(),
-                        zh: "已复制到剪贴板（请按 Ctrl+V 粘贴）".to_string(),
+                        message: PasteMessage::Copied,
                     },
                     weak,
                 );
@@ -1396,13 +1343,7 @@ impl Controller {
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
         if plain && rec.kind == ClipKind::Image {
-            let msg = self
-                .t(
-                    "У зображення немає текстової версії",
-                    "This image has no text version",
-                    "此图片没有文本版本",
-                )
-                .to_string();
+            let msg = self.config.lang.text().image_no_text_version;
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             return;
         }
@@ -1410,9 +1351,7 @@ impl Controller {
         let my_paste_seq = self.next_paste_seq();
         if !plain && rec.kind == ClipKind::Image {
             let Some(path) = rec.image_path.clone().filter(|p| Path::new(p).is_file()) else {
-                let msg = self
-                    .t("Файл зображення не знайдено", "Image file not found", "未找到图片文件")
-                    .to_string();
+                let msg = self.config.lang.text().image_file_missing;
                 self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
                 return;
             };
@@ -1429,10 +1368,7 @@ impl Controller {
                         PasteFeedback {
                             paste_seq: my_paste_seq,
                             expected_clip_seq: initial_clip_seq,
-                            is_error: true,
-                            uk: "Не вдалося декодувати PNG".to_string(),
-                            en: "Failed to decode PNG image".to_string(),
-                            zh: "解码 PNG 图片失败".to_string(),
+                            message: PasteMessage::DecodeFailed,
                         },
                         weak_err,
                     );
@@ -1453,10 +1389,7 @@ impl Controller {
                                 PasteFeedback {
                                     paste_seq: my_paste_seq,
                                     expected_clip_seq: written_seq,
-                                    is_error: false,
-                                    uk: "Скопійовано в буфер (натисніть Ctrl+V)".to_string(),
-                                    en: "Copied to clipboard (press Ctrl+V to paste)".to_string(),
-                                    zh: "已复制到剪贴板（请按 Ctrl+V 粘贴）".to_string(),
+                                    message: PasteMessage::Copied,
                                 },
                                 weak_err,
                             );
@@ -1469,10 +1402,7 @@ impl Controller {
                             PasteFeedback {
                                 paste_seq: my_paste_seq,
                                 expected_clip_seq: initial_clip_seq,
-                                is_error: true,
-                                uk: "Не вдалося скопіювати зображення в буфер".to_string(),
-                                en: "Failed to copy image to clipboard".to_string(),
-                                zh: "复制图片到剪贴板失败".to_string(),
+                                message: PasteMessage::CopyFailed,
                             },
                             weak_err,
                         );
@@ -1489,13 +1419,7 @@ impl Controller {
                 self.spawn_paste_into_window(prev, seq, my_paste_seq, app.as_weak());
             }
             ClipboardWriteOutcome::Failed => {
-                let msg = self
-                    .t(
-                        "Не вдалося скопіювати в буфер",
-                        "Failed to copy to clipboard",
-                        "复制到剪贴板失败",
-                    )
-                    .to_string();
+                let msg = self.config.lang.text().clipboard_copy_failed;
                 self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             }
             ClipboardWriteOutcome::LostOwnership | ClipboardWriteOutcome::Cancelled => {
@@ -1518,13 +1442,7 @@ impl Controller {
                 self.spawn_paste_into_window(prev, seq, my_paste_seq, app.as_weak());
             }
             ClipboardWriteOutcome::Failed => {
-                let msg = self
-                    .t(
-                        "Не вдалося скопіювати в буфер",
-                        "Failed to copy to clipboard",
-                        "复制到剪贴板失败",
-                    )
-                    .to_string();
+                let msg = self.config.lang.text().clipboard_copy_failed;
                 self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             }
             ClipboardWriteOutcome::LostOwnership | ClipboardWriteOutcome::Cancelled => {
@@ -1541,13 +1459,13 @@ impl Controller {
         let now = Database::now_secs();
         let meta = format_clip_meta(&rec, now, lang);
 
-        let title = match rec.kind {
-            ClipKind::Image => self.t("Знімок екрана", "Screenshot", "截图").to_string(),
-            ClipKind::Text => self.t("Текст", "Text", "文本").to_string(),
-            ClipKind::Code => self.t("Фрагмент коду", "Code snippet", "代码片段").to_string(),
-            ClipKind::Url => self.t("Посилання", "Link", "链接").to_string(),
-            ClipKind::Color => self.t("Колір", "Color", "颜色").to_string(),
-            ClipKind::File => format_file_title(&rec, lang),
+        let title: SharedString = match rec.kind {
+            ClipKind::Image => lang.text().screenshot.into(),
+            ClipKind::Text => lang.text().preview_text.into(),
+            ClipKind::Code => lang.text().preview_code.into(),
+            ClipKind::Url => lang.text().preview_link.into(),
+            ClipKind::Color => lang.text().preview_color.into(),
+            ClipKind::File => format_file_title(&rec, lang).into(),
         };
 
         let swatch = if rec.kind == ClipKind::Color {
@@ -1576,7 +1494,7 @@ impl Controller {
         app.set_preview_data(PreviewData {
             id: rec.id as i32,
             kind: rec.kind.as_str().into(),
-            title: title.into(),
+            title,
             meta: meta.into(),
             body: rec.text_content.clone().into(),
             pinned: rec.pinned,
@@ -1640,26 +1558,17 @@ mod tests {
         let stale_gen = PasteFeedback {
             paste_seq: 1,
             expected_clip_seq: 50,
-            is_error: true,
-            uk: "Помилка 1".into(),
-            en: "Error 1".into(),
-            zh: "错误 1".into(),
+            message: PasteMessage::DecodeFailed,
         };
         let stale_clip = PasteFeedback {
             paste_seq: 2,
             expected_clip_seq: 50,
-            is_error: true,
-            uk: "Помилка буфера".into(),
-            en: "Stale clip error".into(),
-            zh: "过期剪贴板错误".into(),
+            message: PasteMessage::CopyFailed,
         };
         let current = PasteFeedback {
             paste_seq: 2,
             expected_clip_seq: 51,
-            is_error: false,
-            uk: "Інфо 2".into(),
-            en: "Info 2".into(),
-            zh: "提示 2".into(),
+            message: PasteMessage::Copied,
         };
         assert!(latest_current_paste_feedback(vec![stale_gen.clone()], 2, 50).is_none());
         assert!(latest_current_paste_feedback(vec![stale_clip.clone()], 2, 51).is_none());
@@ -1668,8 +1577,8 @@ mod tests {
                 .expect("current");
         assert_eq!(picked.paste_seq, 2);
         assert_eq!(picked.expected_clip_seq, 51);
-        assert!(!picked.is_error);
-        assert_eq!(picked.en, "Info 2");
+        assert!(!picked.message.is_error());
+        assert_eq!(picked.message, PasteMessage::Copied);
     }
 
     #[test]

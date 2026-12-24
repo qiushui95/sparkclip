@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { I18n } from "i18n.slint";
+import { I18n, LanguageOption } from "i18n.slint";
 import { ClipRowData, CategoryTabData, GlyphRowData, PreviewData } from "models.slint";
 import { IconButton, KeyCap } from "components/common.slint";
 import { ClipRow } from "components/clip_row.slint";
@@ -9,7 +9,7 @@ import { SettingsView, ExcludedAppsView, ShortcutsView, UpdateView } from "compo
 import { FilterMenuOverlay, MoreMenuOverlay, ItemContextMenuOverlay, ConfirmClearOverlay } from "components/overlays.slint";
 import { SmoothScroll } from "components/smooth_scroll.slint";
 
-export { Theme, I18n, ClipRowData, CategoryTabData, GlyphRowData, PreviewData }
+export { Theme, I18n, LanguageOption, ClipRowData, CategoryTabData, GlyphRowData, PreviewData }
 
 component TabItem inherits Rectangle {
     in property <image> icon;
@@ -166,7 +166,8 @@ export component AppWindow inherits Window {
     // Settings & Updates state
     in property <string> pref-hotkey: "Win+V";
     in property <string> pref-position: "cursor";
-    in property <string> pref-lang: "en";
+    property <bool> language-picker-open;
+    changed page => { root.language-picker-open = false; }
     in property <bool> pref-startup: false;
     in property <bool> pref-disable-win-clip: false;
     in property <bool> pref-replace-win-emoji: true;
@@ -311,6 +312,8 @@ export component AppWindow inherits Window {
                     root.active-overlay = "";
                     root.context-clip-id = "";
                     root.focus-search();
+                } else if root.language-picker-open {
+                    root.language-picker-open = false;
                 } else if root.page != "list" {
                     root.go-back();
                 } else if root.search-query != "" {
@@ -1240,7 +1243,7 @@ export component AppWindow inherits Window {
                 height: 100%;
                 pref-hotkey: root.pref-hotkey;
                 pref-position: root.pref-position;
-                pref-lang: root.pref-lang;
+                language-picker-open <=> root.language-picker-open;
                 pref-startup: root.pref-startup;
                 pref-disable-win-clip: root.pref-disable-win-clip;
                 pref-replace-win-emoji: root.pref-replace-win-emoji;

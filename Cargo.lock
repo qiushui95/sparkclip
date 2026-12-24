@@ -3699,6 +3699,8 @@ name = "sparkclip"
 version = "0.1.4"
 dependencies = [
  "i-slint-core",
+ "icu_locale_core",
+ "icu_plurals",
  "image",
  "rusqlite",
  "serde",
