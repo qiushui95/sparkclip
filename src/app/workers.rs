@@ -395,6 +395,11 @@ fn spawn_ui_bridge(ui_ev_rx: mpsc::Receiver<ServiceEvent>, weak_app: slint::Weak
                             ServiceEvent::OpenSettings => {
                                 app.invoke_section_changed("__open_settings".into());
                             }
+                            ServiceEvent::HotkeyRegisterFailed(hk) => {
+                                app.invoke_section_changed(
+                                    format!("__hotkey_failed:{hk}").into(),
+                                );
+                            }
                             ServiceEvent::Quit => {
                                 let _ = slint::quit_event_loop();
                             }

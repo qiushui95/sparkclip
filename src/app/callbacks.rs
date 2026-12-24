@@ -116,6 +116,17 @@ fn register_window_and_section_callbacks(
                     app.set_page("settings".into());
                     return;
                 }
+                _ if s.starts_with("__hotkey_failed:") => {
+                    let hk = &s["__hotkey_failed:".len()..];
+                    let mut c = ctrl.borrow_mut();
+                    let msg = if c.is_uk() {
+                        format!("Гаряча клавіша {hk} вже зайнята іншою програмою")
+                    } else {
+                        format!("Hotkey {hk} is already in use by another app")
+                    };
+                    c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
+                    return;
+                }
                 "__open_clear" => {
                     ctrl.borrow_mut().open_popup(&app, "history", &ctrl);
                     if app.get_has_unpinned() {
@@ -1122,6 +1133,7 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
                 cfg.hotkey = match cfg.hotkey.as_str() {
                     "Win+V" => "Alt+V".into(),
                     "Alt+V" => "Ctrl+Shift+V".into(),
+                    "Ctrl+Shift+V" => "Ctrl+`".into(),
                     _ => "Win+V".into(),
                 };
             }) {
