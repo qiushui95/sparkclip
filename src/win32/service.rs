@@ -1,6 +1,7 @@
+use crate::config::Language;
 use crate::win32::system::to_wide;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -61,6 +62,7 @@ pub enum ServiceEvent {
     PausedChanged(bool),
     ClearUnpinned,
     OpenSettings,
+    HotkeyRegisterFailed(String),
     Quit,
 }
 
@@ -91,6 +93,7 @@ impl ParsedHotkey {
                 "period" | "." => vk = Some(0xBE), // VK_OEM_PERIOD
                 "semicolon" | ";" => vk = Some(0xBA), // VK_OEM_1
                 "comma" | "," => vk = Some(0xBC),  // VK_OEM_COMMA
+                "`" | "~" | "backquote" | "grave" | "tilde" => vk = Some(0xC0), // VK_OEM_3
                 "space" => vk = Some(0x20),
                 other => {
                     if other.len() == 1 {
@@ -173,7 +176,7 @@ static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_MAIN_KEY: AtomicU32 = AtomicU32::new(0);
 static HOOK_EMOJI_KEY: AtomicU32 = AtomicU32::new(0);
 static HOOK_WIN_EMOJI: AtomicBool = AtomicBool::new(false);
-static TRAY_UK: AtomicBool = AtomicBool::new(true);
+static TRAY_LANG: AtomicU8 = AtomicU8::new(0);
 static TRAY_PAUSED: AtomicBool = AtomicBool::new(false);
 static EVENT_TX: OnceLock<mpsc::Sender<ServiceEvent>> = OnceLock::new();
 static CURRENT_KEYS: std::sync::Mutex<(String, String, bool)> =
@@ -341,8 +344,8 @@ impl ServiceHandle {
 
     /// Updates ONLY the tray language and triggers a tooltip/menu refresh.
     /// Intentionally never mutates `TRAY_PAUSED` (R3-06).
-    pub fn update_tray_language(&self, is_uk: bool) {
-        TRAY_UK.store(is_uk, Ordering::SeqCst);
+    pub fn update_tray_language(&self, lang: Language) {
+        TRAY_LANG.store(lang.to_u8(), Ordering::SeqCst);
         self.refresh_tray();
     }
 
@@ -384,10 +387,10 @@ pub fn start_background_service(
     main_hotkey: String,
     emoji_hotkey: String,
     replace_win_emoji: bool,
-    is_uk: bool,
+    lang: Language,
     on_event: impl Fn(ServiceEvent) + Send + 'static,
 ) -> ServiceHandle {
-    TRAY_UK.store(is_uk, Ordering::SeqCst);
+    TRAY_LANG.store(lang.to_u8(), Ordering::SeqCst);
     if let Ok(mut g) = CURRENT_KEYS.lock() {
         *g = (main_hotkey, emoji_hotkey, replace_win_emoji);
     }
@@ -499,8 +502,9 @@ unsafe fn apply_hotkeys(hwnd: HWND, ll_hook: &mut Option<HHOOK>) {
         if hk.win {
             HOOK_MAIN_KEY.store(hk.pack_u32(), Ordering::SeqCst);
             needs_hook = true;
-        } else {
-            let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_MAIN, hk.to_register_mods(), hk.vk);
+        } else if RegisterHotKey(Some(hwnd), HOTKEY_ID_MAIN, hk.to_register_mods(), hk.vk).is_err()
+        {
+            emit(ServiceEvent::HotkeyRegisterFailed(main_s.clone()));
         }
     }
 
@@ -660,12 +664,14 @@ unsafe fn make_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     };
 
     let paused = TRAY_PAUSED.load(Ordering::Relaxed);
-    let uk = TRAY_UK.load(Ordering::Relaxed);
-    let tip = match (uk, paused) {
-        (true, true) => "SparkClip — запис на паузі",
-        (true, false) => "SparkClip — менеджер буфера обміну",
-        (false, true) => "SparkClip — recording paused",
-        (false, false) => "SparkClip — clipboard manager",
+    let lang = Language::from_u8(TRAY_LANG.load(Ordering::Relaxed));
+    let tip = match (lang, paused) {
+        (Language::Uk, true) => "SparkClip — запис на паузі",
+        (Language::Uk, false) => "SparkClip — менеджер буфера обміну",
+        (Language::En, true) => "SparkClip — recording paused",
+        (Language::En, false) => "SparkClip — clipboard manager",
+        (Language::Zh, true) => "SparkClip — 已暂停记录",
+        (Language::Zh, false) => "SparkClip — 剪贴板管理器",
     };
     let wide = to_wide(tip);
     let len = wide.len().min(nid.szTip.len());
@@ -717,23 +723,37 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
-    let uk = TRAY_UK.load(Ordering::Relaxed);
+    let lang = Language::from_u8(TRAY_LANG.load(Ordering::Relaxed));
     let paused = TRAY_PAUSED.load(Ordering::Relaxed);
 
-    let open_lbl = to_wide(if uk { "Відкрити SparkClip" } else { "Open SparkClip" });
-    let pause_lbl = to_wide(match (uk, paused) {
-        (true, true) => "Відновити запис",
-        (true, false) => "Призупинити запис",
-        (false, true) => "Resume recording",
-        (false, false) => "Pause recording",
+    let open_lbl = to_wide(match lang {
+        Language::Uk => "Відкрити SparkClip",
+        Language::En => "Open SparkClip",
+        Language::Zh => "打开 SparkClip",
     });
-    let clear_lbl = to_wide(if uk {
-        "Очистити незакріплене"
-    } else {
-        "Clear unpinned"
+    let pause_lbl = to_wide(match (lang, paused) {
+        (Language::Uk, true) => "Відновити запис",
+        (Language::Uk, false) => "Призупинити запис",
+        (Language::En, true) => "Resume recording",
+        (Language::En, false) => "Pause recording",
+        (Language::Zh, true) => "恢复记录",
+        (Language::Zh, false) => "暂停记录",
     });
-    let settings_lbl = to_wide(if uk { "Налаштування" } else { "Settings" });
-    let quit_lbl = to_wide(if uk { "Вийти" } else { "Quit" });
+    let clear_lbl = to_wide(match lang {
+        Language::Uk => "Очистити незакріплене",
+        Language::En => "Clear unpinned",
+        Language::Zh => "清空未固定项",
+    });
+    let settings_lbl = to_wide(match lang {
+        Language::Uk => "Налаштування",
+        Language::En => "Settings",
+        Language::Zh => "设置",
+    });
+    let quit_lbl = to_wide(match lang {
+        Language::Uk => "Вийти",
+        Language::En => "Quit",
+        Language::Zh => "退出",
+    });
 
     let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, PCWSTR(open_lbl.as_ptr()));
     let pause_cmd = if paused { MENU_RESUME } else { MENU_PAUSE };
@@ -893,7 +913,20 @@ mod tests {
         let cs_v = ParsedHotkey::parse("Ctrl+Shift+V").unwrap();
         assert!(cs_v.ctrl && cs_v.shift && cs_v.vk == 'V' as u32);
 
+        let ctrl_grave = ParsedHotkey::parse("Ctrl+`").unwrap();
+        assert!(
+            ctrl_grave.ctrl
+                && !ctrl_grave.alt
+                && !ctrl_grave.shift
+                && !ctrl_grave.win
+                && ctrl_grave.vk == 0xC0
+        );
+        for alias in ["Ctrl+~", "Ctrl+Backquote", "Ctrl+Grave", "Ctrl+Tilde"] {
+            assert_eq!(ParsedHotkey::parse(alias), Some(ctrl_grave));
+        }
+
         assert!(ParsedHotkey::parse("V").is_none());
+        assert!(ParsedHotkey::parse("`").is_none());
     }
 
     #[test]
@@ -918,9 +951,11 @@ mod tests {
 
         // Updating tray language must NEVER clobber TRAY_PAUSED (R3-06)
         let dummy_handle = ServiceHandle { hwnd: 0 };
-        dummy_handle.update_tray_language(false);
+        dummy_handle.update_tray_language(Language::En);
         assert!(is_recording_paused());
-        dummy_handle.update_tray_language(true);
+        dummy_handle.update_tray_language(Language::Uk);
+        assert!(is_recording_paused());
+        dummy_handle.update_tray_language(Language::Zh);
         assert!(is_recording_paused());
 
         // Privacy generation monotonically advances

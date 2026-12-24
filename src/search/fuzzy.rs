@@ -1,4 +1,4 @@
-/// Fast Ukrainian + English normalized search matching Plyn's ranking contract:
+/// Fast multilingual (English, Ukrainian & Chinese) normalized search matching Plyn's ranking contract:
 /// 0 = exact prefix, 1 = contiguous substring, 2+span = bounded subsequence (max gap 4 chars).
 pub fn normalize(text: &str) -> String {
     text.to_lowercase()

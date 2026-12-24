@@ -400,9 +400,7 @@ export component ConfirmClearOverlay inherits Rectangle {
             }
 
             Text {
-                text: I18n.uk
-                    ? ("Записів для видалення: " + root.count + ". Закріплені записи залишаться.")
-                    : (root.count + " items will be removed. Pinned items will stay.");
+                text: I18n.confirm-clear-desc(root.count);
                 font-family: Theme.ui-font;
                 font-size: 14px;
                 color: Theme.secondary;

@@ -13,6 +13,16 @@ pub fn summary_row_height(rec: &ClipSummary) -> f32 {
 pub fn quantity(n: usize, one: &str, few: &str, many: &str, en: &str, lang: Language) -> String {
     match lang {
         Language::En => format!("{n} {en}{}", if n == 1 { "" } else { "s" }),
+        Language::Zh => {
+            let unit = match en {
+                "file" => "个文件",
+                "line" => "行",
+                "character" => "个字符",
+                "item" => "条",
+                _ => en,
+            };
+            format!("{n} {unit}")
+        }
         Language::Uk => {
             let m100 = n % 100;
             let m10 = n % 10;
@@ -36,6 +46,7 @@ pub fn time_ago(updated_at: i64, now: i64, lang: Language) -> String {
         return match lang {
             Language::Uk => "щойно".into(),
             Language::En => "just now".into(),
+            Language::Zh => "刚刚".into(),
         };
     }
     let mins = diff / 60;
@@ -43,6 +54,7 @@ pub fn time_ago(updated_at: i64, now: i64, lang: Language) -> String {
         return match lang {
             Language::Uk => format!("{mins} хв тому"),
             Language::En => format!("{mins}m ago"),
+            Language::Zh => format!("{mins} 分钟前"),
         };
     }
     let hours = mins / 60;
@@ -50,12 +62,14 @@ pub fn time_ago(updated_at: i64, now: i64, lang: Language) -> String {
         return match lang {
             Language::Uk => format!("{hours} год тому"),
             Language::En => format!("{hours}h ago"),
+            Language::Zh => format!("{hours} 小时前"),
         };
     }
     let days = hours / 24;
     match lang {
         Language::Uk => format!("{days} дн тому"),
         Language::En => format!("{days}d ago"),
+        Language::Zh => format!("{days} 天前"),
     }
 }
 
@@ -65,12 +79,14 @@ pub fn format_size(bytes: u64, lang: Language) -> String {
         match lang {
             Language::Uk => format!("{mb:.1} МБ"),
             Language::En => format!("{mb:.1} MB"),
+            Language::Zh => format!("{mb:.1} MB"),
         }
     } else {
         let kb = bytes.div_ceil(1024).max(1);
         match lang {
             Language::Uk => format!("{kb} КБ"),
             Language::En => format!("{kb} KB"),
+            Language::Zh => format!("{kb} KB"),
         }
     }
 }
@@ -93,6 +109,7 @@ pub fn format_summary_title(rec: &ClipSummary, lang: Language) -> (String, Strin
             match lang {
                 Language::Uk => "Знімок екрана".into(),
                 Language::En => "Screenshot".into(),
+                Language::Zh => "截图".into(),
             },
             String::new(),
         ),
@@ -245,5 +262,38 @@ mod tests {
         let multi_prev = format_text_preview(multi);
         assert_eq!(multi_prev.lines().count(), 2);
         assert!(multi_prev.ends_with('…'));
+    }
+
+    #[test]
+    fn chinese_quantity_time_size_and_file_titles() {
+        assert_eq!(
+            quantity(3, "файл", "файли", "файлів", "file", Language::Zh),
+            "3 个文件"
+        );
+        assert_eq!(
+            quantity(5, "рядок", "рядки", "рядків", "line", Language::Zh),
+            "5 行"
+        );
+        assert_eq!(
+            quantity(12, "символ", "символи", "символів", "character", Language::Zh),
+            "12 个字符"
+        );
+        assert_eq!(
+            quantity(20, "запис", "записи", "записів", "item", Language::Zh),
+            "20 条"
+        );
+
+        assert_eq!(time_ago(1_000, 1_030, Language::Zh), "刚刚");
+        assert_eq!(time_ago(1_000, 1_300, Language::Zh), "5 分钟前");
+        assert_eq!(time_ago(1_000, 8_200, Language::Zh), "2 小时前");
+        assert_eq!(time_ago(1_000, 260_200, Language::Zh), "3 天前");
+
+        assert_eq!(format_size(512, Language::Zh), "1 KB");
+        assert_eq!(format_size(2 * 1024 * 1024, Language::Zh), "2.0 MB");
+
+        let one = vec!["report.pdf".to_string()];
+        assert_eq!(format_file_title_list(&one, Language::Zh), "report.pdf");
+        let two = vec!["a.txt".to_string(), "b.txt".to_string()];
+        assert_eq!(format_file_title_list(&two, Language::Zh), "2 个文件");
     }
 }
